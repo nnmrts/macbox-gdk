@@ -62,6 +62,12 @@ use mesh::prune_signature;
 
 type Why = &'static str;
 
+enum ReductionMode {
+    Host,
+    Exchange,
+    Across,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Val {
     I32(V),
@@ -1721,15 +1727,7 @@ impl<'a> Lower<'a> {
         // operations), or by the Mac port's (`halves`) where that comes
         // first or nothing else answers ([`Lower::across_first`]); else the
         // reduction is refused, or with half-local reads it is the half's own.
-        let exact = !self.one_host_wave() && self.exchange_halves_in(self.cur_ir);
-        let across = !exact
-            && self.halves
-            && !self.one_host_wave()
-            && self.across_first()
-            && self.across_here();
-        if !exact && !across && self.halves && !self.one_host_wave() {
-            self.same_half(ACROSS)?;
-        }
+        let mode = self.reduction_mode()?;
         let c = self.cur;
         let &m = self
             .x
@@ -1793,7 +1791,7 @@ impl<'a> Lower<'a> {
                 )
             }
         };
-        if exact {
+        if matches!(mode, ReductionMode::Exchange) {
             // A prefix sum also needs the lower half's total.
             let total = prefix.map(|_| {
                 let (k, u) = (self.s.m.i8(0), self.s.m.i8(u8::from(!float)));
@@ -1812,7 +1810,7 @@ impl<'a> Lower<'a> {
                 .exchanged_reduction(op, r, total, ident)
                 .ok_or("a wave reduction's operation");
         }
-        let r = if across {
+        let r = if matches!(mode, ReductionMode::Across) {
             // A prefix's half total: the sum of the half's lanes.
             let total = match prefix {
                 None => r,
@@ -1833,6 +1831,20 @@ impl<'a> Lower<'a> {
             r
         };
         Ok(if float { self.as_int(r) } else { r })
+    }
+
+    fn reduction_mode(&mut self) -> Result<ReductionMode, Why> {
+        if self.one_host_wave() {
+            return Ok(ReductionMode::Host);
+        }
+        if self.exchange_halves_in(self.cur_ir) {
+            return Ok(ReductionMode::Exchange);
+        }
+        if self.across_first() && self.across_here() {
+            return Ok(ReductionMode::Across);
+        }
+        self.same_half("a wave reduction over both 32-lane halves (wave64 on a 32-lane host)")?;
+        Ok(ReductionMode::Host)
     }
 
     fn run(mut self) -> Result<Lowered, Stop> {

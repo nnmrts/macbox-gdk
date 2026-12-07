@@ -432,6 +432,15 @@ fn lowered_wave64(
     host_wave32: bool,
     local: bool,
 ) -> Result<lower::Lowered, crate::ShaderError> {
+    lowered_wave64_with(words, host_wave32, local, lower::Mac::default())
+}
+
+fn lowered_wave64_with(
+    words: &[u32],
+    host_wave32: bool,
+    local: bool,
+    mac: lower::Mac,
+) -> Result<lower::Lowered, crate::ShaderError> {
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64: true,
@@ -484,7 +493,7 @@ fn lowered_wave64(
             reads: local,
             lds: false,
         },
-        mac: Default::default(),
+        mac,
         host_wave32,
     })
 }
@@ -529,9 +538,8 @@ fn the_count_of_lanes_is_the_expansion_its_comments_say() {
     }
 }
 
-/// The count translates, as a wave operation and not from constants; on a
-/// host of 32-lane waves as the 32-bit wave sums do: refused across the
-/// halves, in waves of 32 with half-local reads.
+/// The count uses wave operations. A 32-lane host can exchange the two
+/// partial counts, or use the explicitly requested half-local behavior.
 #[test]
 fn a_whole_wave_sum_of_the_64_bit_float_one_translates() {
     let words = count_of_lanes(0x3FF0_0000);
@@ -539,7 +547,12 @@ fn a_whole_wave_sum_of_the_64_bit_float_one_translates() {
     assert!(whole.wave_ops);
     assert_eq!(whole.wave_size, Some(64));
     assert_eq!(whole.stored_constants, [None]);
-    let refused = lowered_wave64(&words, true, false).map(drop).unwrap_err();
+    let split = lowered_wave64(&words, true, false).expect("cross-half count");
+    assert!(split.port_exchange);
+    let refused = lowered_wave64_with(&words, true, false, lower::Mac {
+        walk: true,
+        ..Default::default()
+    }).map(drop).unwrap_err();
     assert!(
         refused
             .to_string()
@@ -549,6 +562,27 @@ fn a_whole_wave_sum_of_the_64_bit_float_one_translates() {
     let halves = lowered_wave64(&words, true, true).expect("in halves");
     assert!(halves.wave_ops);
     assert_eq!(halves.wave_size, Some(32));
+}
+
+#[test]
+fn a_double_lane_count_exchanges_the_halves_before_conversion() {
+    let words = count_of_lanes(0x3FF0_0000);
+    let local = lowered_wave64(&words, true, true).expect("half-local count");
+    let exchange = lowered_wave64_with(&words, true, true, lower::Mac {
+        exchange: true,
+        ..Default::default()
+    }).expect("whole-wave count");
+    assert_eq!(local.exchanges, 0);
+    assert_eq!(exchange.exchanges, 1);
+    assert!(exchange.barriers > local.barriers);
+    assert_eq!(exchange.wave_size, Some(32));
+
+    let across = lowered_wave64_with(&words, true, true, lower::Mac {
+        across: true,
+        ..Default::default()
+    }).expect("whole-wave count through the alternate exchange");
+    assert!(across.port_exchange);
+    assert!(across.barriers > local.barriers);
 }
 
 /// Any other summand would need 64-bit float additions, which the host

@@ -14,9 +14,9 @@
 //! operations ([`count_f64_high`]). Any other summand is refused: adding
 //! doubles in general needs the arithmetic the host lacks.
 //!
-//! No setting turns this off: without it the programs are refused, and
-//! with it the sum is exact wherever a 32-bit wave sum is (in halves with
-//! half-local reads it counts the host wave's own half, as those do).
+//! The count uses the same cross-half exchange as a 32-bit wave sum. Where an
+//! exchange is unavailable and half-local reads are enabled, it counts only
+//! the lanes of the current host wave.
 //!
 //! [`Shape::ActiveF64`]: super::super::wave::Shape::ActiveF64
 
@@ -63,7 +63,6 @@ impl Lower<'_> {
         if self.mask_data == MaskData::None {
             return Err("a wave reduction in a mesh shader");
         }
-        self.same_half("a wave reduction over both 32-lane halves (wave64 on a 32-lane host)")?;
         let (lo, hi) = (self.i32_of(lo)?, self.i32_of(hi)?);
         if self.s.m.int_value(lo) != Some(0) || self.s.m.int_value(hi) != Some(ONE_HIGH.into()) {
             return Err("a whole-wave sum of 64-bit floats other than of the constant 1.0");
@@ -79,6 +78,7 @@ impl Lower<'_> {
             // A count of at most 64 has no bit in the low dword.
             return Ok(self.s.m.i32(0));
         }
+        let mode = self.reduction_mode()?;
         let on = self.boolean(m, c)?;
         let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
         let x = self.s.m.select(c, on, one, zero);
@@ -93,6 +93,14 @@ impl Lower<'_> {
             119,
             &[x, sum, unsigned],
         );
+        // Combine the integer counts before converting either half to float bits.
+        use super::super::wave::Op;
+        let n = match mode {
+            ReductionMode::Host => n,
+            ReductionMode::Exchange => self.exchanged_reduction(Op::AddU, n, None, 0)
+                .expect("an unsigned sum can exchange its half-wave counts"),
+            ReductionMode::Across => self.reduce_across(Op::AddU, n, n, false, 0)?,
+        };
         Ok(count_f64_high(&mut self.s.m, c, n))
     }
 }

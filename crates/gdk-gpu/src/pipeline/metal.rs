@@ -66,50 +66,46 @@ impl ComputeAccess {
 
     fn from_translated(t: &super::Translated) -> Self {
         use gdk_shader::{ResourceType, RootType};
-        let used = &t.used;
-        if used.is_empty() {
+        if t.host.heap_writes {
+            return Self::CONSERVATIVE;
+        }
+        let has_host_access = t.host.heap
+            || t.host.memory
+            || t.host.memory_writes
+            || t.host.view_marks
+            || !t.host.root_uavs.is_empty()
+            || !t.host.root_srvs.is_empty();
+        if t.used.is_empty() && !has_host_access {
             return Self::CONSERVATIVE;
         }
         let mut out = Self {
             uav_write_mask: 0,
             read_mask: 0,
-            unbounded_buf_read: t.host.memory,
-            unbounded_buf_write: t.host.memory_writes,
+            unbounded_buf_read: false,
+            unbounded_buf_write: false,
             unbounded_tex_read: false,
             unbounded_tex_write: false,
         };
-        if t.host.memory {
-            out.read_mask |= 1;
-        }
-        if t.host.memory_writes {
-            out.uav_write_mask |= 1;
-        }
-        for u in used {
+        let mut has_root_uav_desc = false;
+        let mut has_root_srv_desc = false;
+        for u in &t.used {
             if u.root == RootType::ResourceHeap {
-                let rm = t.host.heap_read_mask();
-                let wm = t.host.heap_write_mask();
-                out.read_mask |= rm;
-                if rm & 1 != 0 {
-                    out.unbounded_buf_read = true;
-                }
-                if rm & 2 != 0 {
-                    out.unbounded_tex_read = true;
-                }
-                if wm != 0 {
-                    out.uav_write_mask |= wm;
-                    if wm & 1 != 0 {
-                        out.unbounded_buf_write = true;
-                    }
-                    if wm & 2 != 0 {
-                        out.unbounded_tex_write = true;
-                    }
-                }
+                out.read_mask |= 3;
+                out.unbounded_buf_read = true;
+                out.unbounded_tex_read = true;
                 continue;
             }
             if matches!(u.kind, ResourceType::Sampler) || matches!(u.root, RootType::ImmediateSampler | RootType::SamplerHeap) {
                 continue;
             }
             let is_uav = matches!(u.kind, ResourceType::Uav);
+            if matches!(u.root, RootType::Descriptor) {
+                if is_uav {
+                    has_root_uav_desc = true;
+                } else if matches!(u.kind, ResourceType::Srv) {
+                    has_root_srv_desc = true;
+                }
+            }
             let is_buf = matches!(u.root, RootType::Descriptor) || u.dwords == 4 || matches!(u.kind, ResourceType::Cbv);
             let is_tex = u.dwords == 8;
             let dynamic = u.stride != 0;
@@ -136,6 +132,35 @@ impl ComputeAccess {
                         out.unbounded_tex_write = true;
                     }
                 }
+            }
+        }
+        if t.host.heap {
+            out.read_mask |= 3;
+            out.unbounded_buf_read = true;
+            out.unbounded_tex_read = true;
+        }
+        if t.host.memory {
+            out.read_mask |= 1;
+            out.unbounded_buf_read = true;
+        }
+        if t.host.memory_writes || t.host.view_marks {
+            out.read_mask |= 1;
+            out.uav_write_mask |= 1;
+            out.unbounded_buf_read = true;
+            out.unbounded_buf_write = true;
+        }
+        if !t.host.root_uavs.is_empty() {
+            out.read_mask |= 1;
+            out.uav_write_mask |= 1;
+            if !has_root_uav_desc {
+                out.unbounded_buf_read = true;
+                out.unbounded_buf_write = true;
+            }
+        }
+        if !t.host.root_srvs.is_empty() {
+            out.read_mask |= 1;
+            if !has_root_srv_desc {
+                out.unbounded_buf_read = true;
             }
         }
         out
@@ -666,5 +691,101 @@ mod tests {
         assert_eq!(slots, 1);
         assert_eq!(inputs[0].offset, 0);
         assert_eq!(inputs[1].offset, 4);
+    }
+
+    fn test_host_shader() -> gdk_shader::emit::HostShader {
+        gdk_shader::emit::HostShader {
+            stage: gdk_shader::HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_srv_bytes: Vec::new(),
+            memory: false,
+            memory_writes: false,
+            view_addresses: false,
+            heap: false,
+            heap_writes: false,
+            heap_domains: 0,
+            view_marks: false,
+            host_reads: Default::default(),
+        }
+    }
+
+    #[test]
+    fn compute_access_tracks_host_memory_view_marks_and_heap_accesses() {
+        use gdk_shader::{ResourceType, RootType, UsedResource};
+        let res = |slot, root, kind, dwords| UsedResource {
+            kind,
+            root,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords,
+            user_data: 0,
+            slot,
+        };
+        let cbv_only = vec![res(0, RootType::Descriptor, ResourceType::Cbv, 2)];
+
+        let mut mem_host = test_host_shader();
+        mem_host.memory = true;
+        let mem_ca = ComputeAccess::from_translated(&crate::pipeline::Translated {
+            host: mem_host,
+            used: cbv_only.clone(),
+        });
+        assert_ne!(mem_ca.read_mask & 1, 0);
+        assert!(mem_ca.unbounded_buf_read);
+        assert_eq!(mem_ca.uav_write_mask, 0);
+
+        for (memory_writes, view_marks) in [(true, false), (false, true)] {
+            let mut host = test_host_shader();
+            host.memory_writes = memory_writes;
+            host.view_marks = view_marks;
+            let ca = ComputeAccess::from_translated(&crate::pipeline::Translated {
+                host,
+                used: cbv_only.clone(),
+            });
+            assert_ne!(ca.uav_write_mask & 1, 0);
+            assert!(ca.unbounded_buf_read);
+            assert!(ca.unbounded_buf_write);
+        }
+
+        let mut heap_read = test_host_shader();
+        heap_read.heap = true;
+        let hr_ca = ComputeAccess::from_translated(&crate::pipeline::Translated {
+            host: heap_read,
+            used: cbv_only.clone(),
+        });
+        assert_eq!(hr_ca.read_mask & 3, 3);
+        assert!(hr_ca.unbounded_buf_read);
+        assert!(hr_ca.unbounded_tex_read);
+        assert_eq!(hr_ca.uav_write_mask, 0);
+
+        let mut heap_write = test_host_shader();
+        heap_write.heap_writes = true;
+        let hw_ca = ComputeAccess::from_translated(&crate::pipeline::Translated {
+            host: heap_write,
+            used: cbv_only,
+        });
+        assert_eq!(hw_ca.uav_write_mask, 3);
+        assert!(hw_ca.unbounded_buf_write);
+        assert!(hw_ca.unbounded_tex_write);
+
+        let exact = ComputeAccess::from_translated(&crate::pipeline::Translated {
+            host: test_host_shader(),
+            used: vec![
+                res(0, RootType::Table, ResourceType::Srv, 4),
+                res(1, RootType::Table, ResourceType::Uav, 8),
+            ],
+        });
+        assert_eq!(exact.read_mask, 3);
+        assert_eq!(exact.uav_write_mask, 2);
+        assert!(!exact.unbounded_buf_read);
+        assert!(!exact.unbounded_buf_write);
+        assert!(!exact.unbounded_tex_read);
+        assert!(!exact.unbounded_tex_write);
     }
 }
