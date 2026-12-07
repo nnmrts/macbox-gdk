@@ -368,6 +368,10 @@ pub(crate) struct Recording {
     pass_sref_dirty: bool,
     /// Bitmask of vertex buffer slots already emitted in the open render pass.
     pass_vb_valid: u32,
+    /// Whether the open render pass has emitted a barrier without
+    /// `BARRIER_NO_INDIRECT_BIT`, which stops the bridge's `K_PASS` clamp
+    /// lookahead and requires closing the pass before a graphics indirect call.
+    pass_saw_ind_barrier: bool,
     /// Epoch-validated per-segment wrap & root-view translation caches (cleared
     /// on segment close or `unmap_epoch` change so every hit is already pinned
     /// in `self.current.pins`; `grow_epoch` clears only `root_entries`).
@@ -375,6 +379,7 @@ pub(crate) struct Recording {
     cache_grow_epoch: u64,
     caches: Option<Box<RecordingCaches>>,
     /// Per-resource compute barrier wave planner (`MACBOX_METAL_WAVE_PLAN`, on by default).
+    wave_plan: bool,
     wave: ComputeWave,
 }
 
@@ -767,6 +772,7 @@ fn new_recording() -> Recording {
     Recording {
         blend: [1.0; 4],
         caches: Some(RecordingCaches::new()),
+        wave_plan: wave_plan_enabled(),
         ..Default::default()
     }
 }
@@ -901,6 +907,25 @@ impl Recording {
         self.pass_blend_dirty = true;
         self.pass_sref_dirty = true;
         self.pass_vb_valid = 0;
+        self.pass_saw_ind_barrier = false;
+    }
+
+    /// Emits a scoped barrier and notes if an open render pass now contains a
+    /// barrier without `BARRIER_NO_INDIRECT_BIT`, blocking `K_PASS` lookahead.
+    fn emit_pass_barrier(&mut self, flags: u64) {
+        self.current.stream.barrier_scoped(flags);
+        if self.pass.is_some() && (flags & crate::metal::Stream::BARRIER_NO_INDIRECT_BIT) == 0 {
+            self.pass_saw_ind_barrier = true;
+        }
+    }
+
+    /// Closes the open render pass before a graphics indirect call if an
+    /// intra-pass barrier without `BARRIER_NO_INDIRECT_BIT` would otherwise
+    /// prevent `K_PASS` indirect-argument clamping from reaching it.
+    fn split_pass_for_indirect(&mut self) {
+        if self.pass_saw_ind_barrier {
+            self.end_pass();
+        }
     }
 
     fn translate_cached(&mut self, va: u64, len: u64) -> Option<crate::metal::memory::Place> {
@@ -1243,6 +1268,12 @@ impl Recording {
                     continue;
                 }
                 let is_uav = matches!(u.kind, ResourceType::Uav);
+                let mark_unk = |acc: &mut DispatchAccess, is_uav: bool, is_tex: bool| match (is_uav, is_tex) {
+                    (true, true) => acc.unk_tex_w = true,
+                    (true, false) => acc.unk_buf_w = true,
+                    (false, true) => acc.unk_tex_r = true,
+                    (false, false) => acc.unk_buf_r = true,
+                };
                 match u.root {
                     RootType::ResourceHeap => {
                         let rm = translated.host.heap_read_mask();
@@ -1290,11 +1321,11 @@ impl Recording {
                                 } else {
                                     acc.buf_reads.push(range);
                                 }
-                            } else if is_uav {
-                                acc.unk_buf_w = true;
                             } else {
-                                acc.unk_buf_r = true;
+                                mark_unk(&mut acc, is_uav, false);
                             }
+                        } else {
+                            mark_unk(&mut acc, is_uav, false);
                         }
                     }
                     RootType::Table if u.stride == 0 => {
@@ -1316,6 +1347,7 @@ impl Recording {
                                 found
                             }
                         };
+                        let is_tex = u.dwords == 8;
                         if let Some((handle, start, end, step, twin)) = resolved {
                             let at = handle + u64::from(u.table_offset_dwords) * 4;
                             if at >= start && at < end {
@@ -1341,20 +1373,14 @@ impl Recording {
                                     } else {
                                         acc.tex_reads.push(tex);
                                     }
-                                } else if is_uav {
-                                    if u.dwords == 8 {
-                                        acc.unk_tex_w = true;
-                                    } else {
-                                        acc.unk_buf_w = true;
-                                    }
+                                } else {
+                                    mark_unk(&mut acc, is_uav, is_tex);
                                 }
-                            }
-                        } else if is_uav {
-                            if u.dwords == 8 {
-                                acc.unk_tex_w = true;
                             } else {
-                                acc.unk_buf_w = true;
+                                mark_unk(&mut acc, is_uav, is_tex);
                             }
+                        } else {
+                            mark_unk(&mut acc, is_uav, is_tex);
                         }
                     }
                     _ => {}
@@ -1381,7 +1407,7 @@ impl Recording {
         if ca.uav_write_mask & 2 != 0 {
             hflags |= crate::metal::Stream::DISPATCH_WRITE_TEX_BIT;
         }
-        if !wave_plan_enabled() {
+        if !self.wave_plan {
             return hflags;
         }
         self.collect_compute_access(p, indirect_bufs);
@@ -2439,6 +2465,7 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
             arg_buf,
             stage_args,
             blend: [1.0; 4],
+            wave_plan: wave_plan_enabled(),
             ..Default::default()
         };
     });
@@ -2927,6 +2954,15 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     dispatch_with(this, [x, y, z], flags);
 }
 
+#[inline]
+fn transition_needs_compute_barrier(before: u32, after: u32) -> bool {
+    // States touched or produced by compute/copy/raytracing stages (UAV,
+    // NON_PIXEL_SHADER_RESOURCE, INDIRECT_ARGUMENT, COPY_DEST, COPY_SOURCE,
+    // RAYTRACING_ACCELERATION_STRUCTURE).
+    const COMPUTE_STATES: u32 = 0x8 | 0x40 | 0x200 | 0x400 | 0x800 | 0x0040_0000;
+    before == 0 || after == 0 || (before & COMPUTE_STATES) != 0 || (after & COMPUTE_STATES) != 0
+}
+
 extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barrier) -> u32 {
     let mut syncs: Vec<(Arc<MetalTexture>, bool)> = Vec::new();
     let mut touched: Vec<This> = Vec::new();
@@ -2987,7 +3023,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 continue;
             }
             need_barrier = true;
-            if before == 0 || after == 0 || (before & UAV) != 0 || (after & UAV) != 0 {
+            if transition_needs_compute_barrier(before, after) {
                 needs_compute_barrier = true;
             }
             if before == 0 || after == 0 || ((before & RENDER_STATES) != 0 && (after & RENDER_STATES) != 0) {
@@ -3147,7 +3183,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                     res_handles.clear();
                 }
             }
-            if wave_plan_enabled() && r.wave.active && !hard_global && syncs.is_empty() && r.pass.is_none() {
+            if r.wave_plan && r.wave.active && !hard_global && syncs.is_empty() && r.pass.is_none() {
                 if needs_compute_barrier {
                     let scope = if !global_barrier && all_textures {
                         2u8
@@ -3165,6 +3201,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             } else {
                 r.flush_compute_wave();
                 r.emit_barrier_with_res(flags, &res_handles);
+                if r.pass.is_some() && (flags & crate::metal::Stream::BARRIER_NO_INDIRECT_BIT) == 0 {
+                    r.pass_saw_ind_barrier = true;
+                }
             }
         }
         if !syncs.is_empty() {
@@ -3237,7 +3276,8 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
     const ACCESS_UAV: u32 = 0x10;
     const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
     const ACCESS_READ_ONLY: u32 = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000 | ACCESS_NO_ACCESS;
-    const SYNC_COMPUTE: u32 = 0x1 | 0x80 | 0x100 | 0x800 | 0x2000 | 0x4000;
+    const SYNC_COMPUTE: u32 =
+        0x1 | 0x80 | 0x100 | 0x200 | 0x800 | 0x2000 | 0x4000 | 0x0100_0000 | 0x0200_0000 | 0x0400_0000 | 0x0800_0000;
     const SYNC_RENDER: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x2000;
     let pure_read = |a: u32| a != 0 && (a & !ACCESS_READ_ONLY) == 0;
 
@@ -3409,7 +3449,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
             if !global_barrier && !needs_render_barrier {
                 flags |= crate::metal::Stream::BARRIER_NO_RENDER_BIT;
             }
-            if wave_plan_enabled() && r.wave.active && !global_barrier && syncs.is_empty() && r.pass.is_none() {
+            if r.wave_plan && r.wave.active && !global_barrier && syncs.is_empty() && r.pass.is_none() {
                 if needs_compute_barrier {
                     let scope = if all_textures { 2u8 } else if all_buffers { 1u8 } else { 3u8 };
                     r.wave.pending_barrier_scope |= scope;
@@ -3419,7 +3459,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                 }
             } else {
                 r.flush_compute_wave();
-                r.current.stream.barrier_scoped(flags);
+                r.emit_pass_barrier(flags);
             }
         }
         if !syncs.is_empty() {
@@ -3752,6 +3792,7 @@ impl Recording {
             } else {
                 None
             };
+            self.split_pass_for_indirect();
             let Some(p) = self.bind_draw() else { return true };
             let mut expands = Vec::new();
             for slot in 0..16u32 {
@@ -3838,6 +3879,7 @@ impl Recording {
             },
             _ => None,
         };
+        self.split_pass_for_indirect();
         let Some(p) = self.bind_draw() else { return true };
         let what = match (kind, geometry, primitive, index) {
             (0, Some(sizes), _, _) => Indirect::Geometry { sizes, indices: None },
@@ -4743,6 +4785,42 @@ mod tests {
     }
 
     #[test]
+    fn intra_pass_buffer_barrier_splits_pass_before_graphics_indirect() {
+        use crate::metal::stream::{Kind, Stream};
+
+        let mut r = new_recording();
+        let pass_key = PassKey { colors: [None; 8], depth: None, no_target_size: (64, 64) };
+
+        // Outside an open pass, a barrier never arms pass_saw_ind_barrier and splitting is a no-op.
+        r.emit_pass_barrier(Stream::BARRIER_SCOPE_BUF_ONLY_BIT);
+        assert!(!r.pass_saw_ind_barrier);
+        let words_before = r.current.stream.words().len();
+        r.split_pass_for_indirect();
+        assert_eq!(r.current.stream.words().len(), words_before);
+
+        // Inside an open pass, a texture-only barrier with BARRIER_NO_INDIRECT_BIT keeps the pass intact.
+        r.pass = Some(pass_key);
+        r.emit_pass_barrier(Stream::BARRIER_NO_INDIRECT_BIT | Stream::BARRIER_SCOPE_TEX_ONLY_BIT);
+        assert!(!r.pass_saw_ind_barrier);
+        let words_before_tex = r.current.stream.words().len();
+        r.split_pass_for_indirect();
+        assert!(r.pass.is_some());
+        assert_eq!(r.current.stream.words().len(), words_before_tex);
+
+        // Inside an open pass, a buffer barrier without BARRIER_NO_INDIRECT_BIT arms the split so a
+        // subsequent graphics indirect call closes the pass (`K_END_PASS`) before binding a fresh pass.
+        r.emit_pass_barrier(Stream::BARRIER_SCOPE_BUF_ONLY_BIT);
+        assert!(r.pass_saw_ind_barrier);
+        let words_before_split = r.current.stream.words().len();
+        r.split_pass_for_indirect();
+        assert!(r.pass.is_none());
+        assert!(!r.pass_saw_ind_barrier);
+        let words = r.current.stream.words();
+        assert_eq!(words.len(), words_before_split + 1);
+        assert_eq!(words[words_before_split] & 0xffff, Kind::EndPass as u64);
+    }
+
+    #[test]
     fn texture_copies_run_on_the_gpu_between_textures_and_title_memory() {
         let name = "texture_copies_run_on_the_gpu_between_textures_and_title_memory";
         let Some(m) = crate::metal::metal() else {
@@ -4948,9 +5026,7 @@ mod tests {
         assert_eq!(m.errors(), 0);
         // SAFETY: GPU finished; 16 dwords written.
         let words = unsafe { std::slice::from_raw_parts(buf.cpu as *const u32, 16) };
-        for i in 0..16 {
-            assert_eq!(words[i], if i % 2 == 0 { 0x11223344 } else { 0x55667788 }, "word {i}");
-        }
+        assert_eq!(words[..16], (0..16).map(|i| if i % 2 == 0 { 0x11223344 } else { 0x55667788 }).collect::<Vec<_>>());
         m.release(buf.handle);
     }
 
@@ -4981,5 +5057,44 @@ mod tests {
         assert!(pins.is_empty(), "idle segment with buried handle should unpin");
         assert!(pins.had_miss, "released segment must force re-resolution");
         assert!(!memory::segment_valid(&pins, 1, 0));
+    }
+
+    #[test]
+    fn compute_wave_and_transitions_catch_unresolved_srvs_and_rt_copy_barriers() {
+        let mut wave = ComputeWave {
+            active: false,
+            buf_reads: Vec::new(),
+            buf_writes: Vec::new(),
+            tex_reads: Vec::new(),
+            tex_writes: Vec::new(),
+            unk_buf_r: false,
+            unk_buf_w: false,
+            unk_tex_r: false,
+            unk_tex_w: false,
+            pending_barrier_scope: 0,
+            pending_barrier_flags: 0,
+            deferred_barrier_seen: 0,
+            scratch: Default::default(),
+            ..Default::default()
+        };
+        let mut write_acc = DispatchAccess::default();
+        write_acc.buf_writes.push((0x1000, 0x2000));
+        write_acc.tex_writes.push(42);
+        wave.record(&write_acc);
+
+        let mut unk_buf_read = DispatchAccess::default();
+        unk_buf_read.unk_buf_r = true;
+        assert_eq!(wave.conflicts_with(&unk_buf_read) & 1, 1);
+
+        let mut unk_tex_read = DispatchAccess::default();
+        unk_tex_read.unk_tex_r = true;
+        assert_eq!(wave.conflicts_with(&unk_tex_read) & 2, 2);
+
+        // COPY_DEST (0x400) -> NON_PIXEL_SHADER_RESOURCE (0x40)
+        assert!(transition_needs_compute_barrier(0x400, 0x40));
+        // RAYTRACING_ACCELERATION_STRUCTURE (0x0040_0000) -> NON_PIXEL_SHADER_RESOURCE (0x40)
+        assert!(transition_needs_compute_barrier(0x0040_0000, 0x40));
+        // RENDER_TARGET (0x4) -> PIXEL_SHADER_RESOURCE (0x80) does not need a compute barrier
+        assert!(!transition_needs_compute_barrier(0x4, 0x80));
     }
 }
