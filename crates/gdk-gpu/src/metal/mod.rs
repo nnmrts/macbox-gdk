@@ -605,6 +605,29 @@ impl Metal {
         }
     }
 
+    /// Re-presents a minimal frame with the updated `Compiling N` HUD count
+    /// while `pipeline::make` drains cold-start shader compilation on load.
+    pub(crate) fn pump_compile_hud(&self, waiting: u64) {
+        if !HAS_LAYER.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(_p) = self.presenting.try_lock() else {
+            return;
+        };
+        let mut args = PresentArgs {
+            frame: crate::frame::current(),
+            refit: waiting << 1,
+            texture: 0,
+            overlay: 0,
+            pipes_left: waiting,
+            pipes_done: crate::pipeline::made_so_far(),
+            hud_hidden: u64::from(hud_hidden()),
+            ..Default::default()
+        };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::Present, &mut args) };
+    }
+
     /// Shows title frame `frame`, whose shown plane is `size` (width,
     /// height) when known, in MacBox's window.
     pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, overlay: Handle, refit: bool) {
@@ -613,11 +636,39 @@ impl Metal {
             return;
         }
         HAS_LAYER.store(true, Ordering::Release);
-        let waiting = crate::pipeline::waiting();
-        let refit_word = u64::from(refit) | (waiting << 1);
-        let mut args = PresentArgs { frame, refit: refit_word, texture, overlay, ..Default::default() };
-        // SAFETY: the entry's struct.
+        let mut args = PresentArgs {
+            frame,
+            refit: u64::from(refit),
+            texture,
+            overlay,
+            pipes_left: crate::pipeline::making(),
+            pipes_done: crate::pipeline::made_so_far(),
+            hud_hidden: u64::from(hud_hidden()),
+            ..Default::default()
+        };
+        #[cfg(feature = "diagnostics")]
+        let pixels = {
+            let (w, h) = p.size;
+            let len = w.checked_mul(h).and_then(|n| n.checked_mul(4)).filter(|&n| n > 0 && n <= 256 * 1024 * 1024);
+            if let Some(len) = len
+                && (crate::capture::clip(frame) || crate::capture::requested(frame) || crate::capture::wanted(frame))
+            {
+                let mut pixels = vec![0u8; len as usize];
+                args.capture_ptr = pixels.as_mut_ptr() as u64;
+                args.capture_len = len;
+                pixels
+            } else {
+                Vec::new()
+            }
+        };
+        #[cfg(feature = "diagnostics")]
+        crate::capture::census_present(frame);
+        // SAFETY: the entry's struct and, when requested, the writable pixel buffer.
         unsafe { self.bridge.call(Call::Present, &mut args) };
+        #[cfg(feature = "diagnostics")]
+        if args.captured != 0 {
+            crate::capture::save(frame, args.width as u32, args.height as u32, args.width as usize * 4, true, &pixels);
+        }
         let now = Instant::now();
         let sums = frame_sums();
         if let Some(last) = p.last.replace(now)
@@ -733,7 +784,11 @@ impl Metal {
                 }
             },
         };
-        let mut args = LayerArgs { hwnd: hwnd.0 as usize as u64, ok: 0, width: 0, height: 0, err: [0; 128] };
+        #[cfg(feature = "diagnostics")]
+        let capture_enabled = u64::from(crate::capture::folder().is_some());
+        #[cfg(not(feature = "diagnostics"))]
+        let capture_enabled = 0;
+        let mut args = LayerArgs { hwnd: hwnd.0 as usize as u64, capture_enabled, ok: 0, width: 0, height: 0, err: [0; 128] };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Layer, &mut args) };
         if args.ok == 0 {
@@ -753,4 +808,21 @@ impl Metal {
         }
         true
     }
+}
+
+/// Whether the FPS overlay is hidden: F1 shows and hides it.
+fn hud_hidden() -> bool {
+    use std::sync::atomic::AtomicBool;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    static HIDDEN: AtomicBool = AtomicBool::new(false);
+    static HELD: AtomicBool = AtomicBool::new(false);
+    const VK_F1: i32 = 0x70;
+    // SAFETY: a plain key-state query.
+    let down = unsafe { GetAsyncKeyState(VK_F1) } < 0;
+    if down && !HELD.swap(true, Ordering::Relaxed) {
+        HIDDEN.fetch_xor(true, Ordering::Relaxed);
+    } else if !down {
+        HELD.store(false, Ordering::Relaxed);
+    }
+    HIDDEN.load(Ordering::Relaxed)
 }

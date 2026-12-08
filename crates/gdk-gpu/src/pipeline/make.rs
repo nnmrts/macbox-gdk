@@ -49,6 +49,10 @@ pub(crate) struct Pending {
     /// before any wait), so quiet-queue first-use waits do not repeat across
     /// frames for multi-second outlier shaders.
     first_wait_frame: AtomicU64,
+    /// Uses dropped because it was not made yet, and whether a use after
+    /// such drops was logged (`pipeline used after dropped uses`).
+    dropped_uses: AtomicU64,
+    recovered: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -88,6 +92,8 @@ impl Pending {
             skipped_shader,
             used: AtomicBool::new(false),
             first_wait_frame: AtomicU64::new(u64::MAX),
+            dropped_uses: AtomicU64::new(0),
+            recovered: AtomicBool::new(false),
         }
     }
 
@@ -285,6 +291,47 @@ fn live_budget(
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
+/// Unique pipelines queued across this run, and completed so far.
+static TOTAL_QUEUED: AtomicU64 = AtomicU64::new(0);
+static TOTAL_DONE: AtomicU64 = AtomicU64::new(0);
+
+fn maybe_log_prewarm_progress(done: u64, waiting: u64, total: u64, force: bool) {
+    if !prewarm_all() {
+        return;
+    }
+    static START: OnceLock<Instant> = OnceLock::new();
+    static LAST_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+    let elapsed_ms = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    if force {
+        LAST_MS.store(elapsed_ms, Ordering::Relaxed);
+    } else {
+        let prev = LAST_MS.load(Ordering::Relaxed);
+        if prev != u64::MAX && elapsed_ms.saturating_sub(prev) < 500 {
+            return;
+        }
+        if LAST_MS
+            .compare_exchange(prev, elapsed_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+    }
+    tracing::info!(
+        done,
+        total = total.max(done),
+        waiting,
+        made = ?super::metal::made(),
+        refused = ?super::metal::refused(),
+        "prewarm progress"
+    );
+}
+
+fn note_prewarm_done(left: u64) {
+    let done = TOTAL_DONE.fetch_add(1, Ordering::Relaxed) + 1;
+    let total = TOTAL_QUEUED.load(Ordering::Relaxed).max(done);
+    maybe_log_prewarm_progress(done, left, total, left == 0);
+}
+
 /// Uses skipped because the pipeline was still compiling when the frame's wait
 /// budget ran out (not refused or explicitly skipped via `MACBOX_SKIP_PIPELINES`).
 static PENDING_SKIPS: AtomicU64 = AtomicU64::new(0);
@@ -292,6 +339,11 @@ static PENDING_SKIPS: AtomicU64 = AtomicU64::new(0);
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
+}
+
+/// Pipelines made so far this run (for the FPS overlay).
+pub(crate) fn made_so_far() -> u64 {
+    TOTAL_DONE.load(Ordering::Relaxed)
 }
 
 /// Pending-compile skips since the last call (for the frame summary).
@@ -311,10 +363,24 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, true);
-        wait(p, crate::frame::current());
+        let frame = crate::frame::current();
+        wait(p, frame);
         if p.made.get().is_none() {
             PENDING_SKIPS.fetch_add(1, Ordering::Relaxed);
+            // Once a pipeline: its uses are being lost. With the line below,
+            // which a pass the title never runs again does not get, this
+            // names work that is lost for the whole run.
+            if p.dropped_uses.fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::info!(shaders = ?p.shaders, frame, "pipeline not made yet: its use is dropped");
+            }
         }
+    } else if p.dropped_uses.load(Ordering::Relaxed) != 0 && !p.recovered.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            shaders = ?p.shaders,
+            dropped = p.dropped_uses.load(Ordering::Relaxed),
+            frame = crate::frame::current(),
+            "pipeline used after dropped uses"
+        );
     }
     p.made.get()?.as_ref()
 }
@@ -354,9 +420,14 @@ fn start(p: &Arc<Pending>, now: bool) {
 fn enqueue(p: &Pending, now: bool) -> Option<bool> {
     let first = !p.queued.swap(true, Ordering::Relaxed);
     if first {
-        PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+        let total = TOTAL_QUEUED.fetch_add(1, Ordering::Relaxed) + 1;
+        let waiting = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
+        PEAK.fetch_max(waiting, Ordering::Relaxed);
         if p.screen {
             screen::queued();
+        }
+        if prewarm_all() {
+            maybe_log_prewarm_progress(TOTAL_DONE.load(Ordering::Relaxed), waiting, total, total == 1);
         }
     }
     let ahead = now && !p.now.swap(true, Ordering::Relaxed);
@@ -386,8 +457,95 @@ pub(crate) fn early(p: &Arc<Pending>) {
     }
 }
 
-/// Waits for `p` while frame `frame` has budget left.
+/// `MACBOX_COMPILE_ON_LOAD` (default ON on native Metal, `0`/`off` disables):
+/// drain cold-start shader compilation before dropping draws/dispatches so
+/// one-time initialization passes (water simulation, shadow cascades) are
+/// never dropped and gameplay does not stutter compiling shaders.
+fn compile_on_load() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if cfg!(test) || !crate::metal::on() {
+            return false;
+        }
+        !std::env::var("MACBOX_COMPILE_ON_LOAD")
+            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
+    })
+}
+
+/// How long compile-on-load may block the title between two presents. A
+/// title's watchdog ends the process when its render thread is stuck for
+/// about 30 s (a cold start that drained for 30 s crashed so, and one with
+/// thousands of pipelines waiting crashed at the end of a 20 s slice), so the drain
+/// goes in slices that stay well under that, one per presented frame (the
+/// screen passes' wait keeps under it the same way, see [`screen`]).
+const LOAD_WINDOW: Duration = Duration::from_secs(8);
+
+/// When the running compile-on-load window ends: the window opens at the
+/// first wait after a present and closes `LOAD_WINDOW` later.
+fn load_window_end(presents: u64, now: Instant) -> Instant {
+    static WINDOW: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+    let mut held = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    match *held {
+        Some((p, end)) if p == presents => end,
+        _ => {
+            *held = Some((presents, now + LOAD_WINDOW));
+            now + LOAD_WINDOW
+        }
+    }
+}
+
+/// Waits for `p` while frame `frame` has budget left (or until ready when
+/// `MACBOX_COMPILE_ON_LOAD` is enabled on Metal, within [`LOAD_WINDOW`] per
+/// presented frame).
 fn wait(p: &Pending, frame: u64) {
+    if compile_on_load() {
+        let window_end = load_window_end(crate::queue::presented(), Instant::now());
+        let q = WAITING.load(Ordering::Relaxed);
+        if q >= 16 {
+            let started = Instant::now();
+            tracing::info!(waiting = q, "compile-on-load: draining queued shaders before gameplay");
+            let (lock, done) = &DONE;
+            let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let limit = Duration::from_secs(240);
+            while WAITING.load(Ordering::Relaxed) > 0 && started.elapsed() < limit && Instant::now() < window_end {
+                let left = WAITING.load(Ordering::Relaxed);
+                drop(held);
+                if let Some(m) = crate::metal::metal() {
+                    m.pump_compile_hud(left);
+                }
+                held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if WAITING.load(Ordering::Relaxed) == 0 {
+                    break;
+                }
+                held = done
+                    .wait_timeout(held, Duration::from_millis(200))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+            drop(held);
+            tracing::info!(
+                ms = started.elapsed().as_millis() as u64,
+                remaining = WAITING.load(Ordering::Relaxed),
+                "compile-on-load: shader batch drained"
+            );
+        }
+        if p.made.get().is_none() {
+            let started = Instant::now();
+            let limit = Duration::from_secs(30);
+            let (lock, done) = &DONE;
+            let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            // No HUD frame here (upstream ab9371f): its present carries no
+            // picture, so a mid-game wait for one pipeline flashed the
+            // placeholder colour for a frame.
+            while p.made.get().is_none() && started.elapsed() < limit && Instant::now() < window_end {
+                held = done
+                    .wait_timeout(held, Duration::from_millis(200))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+        }
+        return;
+    }
     if p.screen && wait_long(p) {
         return;
     }
@@ -507,7 +665,8 @@ fn queue(p: Arc<Pending>, now: bool) {
         // No worker: made here instead.
         if !p.taken.swap(true, Ordering::Relaxed) {
             p.make();
-            WAITING.fetch_sub(1, Ordering::Relaxed);
+            let left = WAITING.fetch_sub(1, Ordering::Relaxed) - 1;
+            note_prewarm_done(left);
             if p.screen {
                 screen::made();
             }
@@ -559,7 +718,9 @@ fn work(kind: usize) {
         if p.screen {
             screen::made();
         }
-        if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+        let left = WAITING.fetch_sub(1, Ordering::Relaxed) - 1;
+        note_prewarm_done(left);
+        if left == 0 {
             drained();
         } else {
             super::library::save(false);
@@ -721,6 +882,19 @@ mod tests {
         // Subsequent frames of a still-compiling slow outlier drop to the tight floor.
         assert_eq!(live_budget(true, 501, false, 1, None), Duration::from_millis(GRAPHICS_BURST_MS));
         assert_eq!(live_budget(false, 501, false, 1, None), Duration::from_millis(COMPUTE_BURST_MS));
+    }
+
+    /// The compile-on-load window opens at the first wait after a present
+    /// and is the same until the next present.
+    #[test]
+    fn load_window_is_one_per_present() {
+        let t = Instant::now();
+        let end = load_window_end(7, t);
+        assert_eq!(end, t + LOAD_WINDOW);
+        assert_eq!(load_window_end(7, t + Duration::from_secs(5)), end);
+        let later = t + Duration::from_secs(30);
+        assert_eq!(load_window_end(8, later), later + LOAD_WINDOW);
+        assert!(LOAD_WINDOW < Duration::from_secs(25));
     }
 
     #[test]

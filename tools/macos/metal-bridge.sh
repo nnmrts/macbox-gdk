@@ -129,7 +129,10 @@ static _Atomic u64 archive_dirty_count[ARCHIVE_KINDS], archive_save_scheduled, a
 static _Atomic u64 archive_hits, archive_misses;
 static _Atomic int hud_compiles_active;
 static _Atomic u64 hud_last_compile_ns;
-static _Atomic u64 hud_waiting_pipelines;
+// Pipelines the title's queue still has to make, and has made (from present).
+static _Atomic u64 hud_pipes_left, hud_pipes_done;
+// F1 hides the overlay (read on the title's side, passed with each present).
+static _Atomic int hud_off;
 // Shards read at init, shards written to disk, and failures registering a
 // pipeline, serializing a shard or moving it into place (`archive_stats`).
 static _Atomic u64 archive_shards_loaded, archive_shards_written;
@@ -1404,7 +1407,7 @@ static void install_mouse_monitor_main(void)
 }
 
 // 2: a Metal layer on window `hwnd`'s client area, through winemac.
-struct layer_args { u64 hwnd, ok, width, height; char err[128]; };
+struct layer_args { u64 hwnd, capture_enabled, ok, width, height; char err[128]; };
 static NTSTATUS make_layer(void *p)
 {
     struct layer_args *a = p;
@@ -1434,6 +1437,7 @@ static NTSTATUS make_layer(void *p)
             }
             macdrv->on_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+                if (a->capture_enabled) layer.framebufferOnly = NO;
                 install_mouse_monitor_main();
             });
             app_nap_suppress(0);
@@ -1455,7 +1459,9 @@ struct fps_hud_uniform {
     float inv_target[4];
     float color[4];
     uint32_t count0, fps_chars, count1, count2;
-    uint8_t chars[96];
+    uint32_t count3, bar_on;
+    float bar_frac, bar_w;
+    uint8_t chars[128];
 };
 static NSString *const PRESENT_SOURCE = @
     "#include <metal_stdlib>\n"
@@ -1478,9 +1484,11 @@ static NSString *const PRESENT_SOURCE = @
     "    float4 inv_target;\n"
     "    float4 color;\n"
     "    uint count0, fps_chars, count1, count2;\n"
-    "    uchar chars[96];\n"
+    "    uint count3, bar_on;\n"
+    "    float bar_frac, bar_w;\n"
+    "    uchar chars[128];\n"
     "};\n"
-    "constant uchar kHudGlyphs[38][7] = {\n"
+    "constant uchar kHudGlyphs[44][7] = {\n"
     "    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},\n" // 0
     "    {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},\n" // 1
     "    {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F},\n" // 2
@@ -1519,26 +1527,28 @@ static NSString *const PRESENT_SOURCE = @
     "    {0x04,0x04,0x0E,0x04,0x04,0x05,0x02},\n" // 35: t
     "    {0x00,0x00,0x11,0x11,0x11,0x11,0x0F},\n" // 36: u
     "    {0x00,0x00,0x16,0x19,0x10,0x10,0x10},\n" // 37: r
+    "    {0x10,0x10,0x16,0x19,0x11,0x11,0x11},\n" // 38: h
+    "    {0x00,0x00,0x0E,0x01,0x0F,0x11,0x0F},\n" // 39: a
+    "    {0x01,0x01,0x0D,0x13,0x11,0x11,0x0F},\n" // 40: d
+    "    {0x06,0x09,0x08,0x1C,0x08,0x08,0x08},\n" // 41: f
+    "    {0x00,0x0C,0x0C,0x00,0x0C,0x0C,0x00},\n" // 42: :
+    "    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F},\n" // 43: E
     "};\n"
-    "static inline bool hud_hit(int2 gp, constant FpsHud &h, thread uint &row_out, thread uint &ci_out) {\n"
+    // Four rows 10 glyph pixels apart; a char's top bit marks it dim (labels).
+    "static inline bool hud_hit(int2 gp, constant FpsHud &h, thread uint &row_out, thread uint &ci_out, thread bool &dim_out) {\n"
     "    if (gp.x < 0 || gp.y < 0) return false;\n"
-    "    uint row, ry, cnt;\n"
-    "    if (gp.y < 7) {\n"
-    "        row = 0u; ry = uint(gp.y); cnt = h.count0;\n"
-    "    } else if (gp.y >= 10 && gp.y < 17) {\n"
-    "        row = 1u; ry = uint(gp.y - 10); cnt = h.count1;\n"
-    "    } else if (gp.y >= 20 && gp.y < 27 && h.count2 > 0u) {\n"
-    "        row = 2u; ry = uint(gp.y - 20); cnt = h.count2;\n"
-    "    } else {\n"
-    "        return false;\n"
-    "    }\n"
+    "    uint row = uint(gp.y) / 10u, ry = uint(gp.y) % 10u;\n"
+    "    if (row > 3u || ry >= 7u) return false;\n"
+    "    uint cnt = row == 0u ? h.count0 : row == 1u ? h.count1 : row == 2u ? h.count2 : h.count3;\n"
     "    uint ci = uint(gp.x) / 6u;\n"
     "    uint gx = uint(gp.x) % 6u;\n"
     "    if (ci >= cnt || gx >= 5u) return false;\n"
-    "    uchar g = h.chars[row * 32u + ci];\n"
-    "    if (g >= 38u) return false;\n"
+    "    uchar raw = h.chars[row * 32u + ci];\n"
+    "    uchar g = raw & 0x7Fu;\n"
+    "    if (g >= 44u) return false;\n"
     "    row_out = row;\n"
     "    ci_out = ci;\n"
+    "    dim_out = (raw & 0x80u) != 0u;\n"
     "    return ((kHudGlyphs[g][ry] >> (4u - gx)) & 1u) != 0u;\n"
     "}\n"
     "vertex V fps_hud_vertex(uint id [[vertex_id]], constant FpsHud &h [[buffer(0)]]) {\n"
@@ -1560,14 +1570,20 @@ static NSString *const PRESENT_SOURCE = @
     "    float4 bg = mix(float4(0.05, 0.07, 0.10, 0.76), float4(1.0, 1.0, 1.0, 0.24), border);\n"
     "    bg.a *= edge_a;\n"
     "    int2 gp = int2(floor((v.uv - float2(5.0 * sc, 3.0 * sc)) / sc));\n"
-    "    uint row = 0, ci = 0;\n"
-    "    if (hud_hit(gp, h, row, ci)) {\n"
-    "        float3 fg = (row == 0u) ? ((ci < h.fps_chars) ? h.color.rgb : float3(0.86, 0.90, 0.94))\n"
-    "                  : ((row == 2u) ? float3(1.00, 0.82, 0.25) : float3(0.76, 0.84, 0.92));\n"
+    "    uint row = 0, ci = 0; bool dim = false;\n"
+    "    if (hud_hit(gp, h, row, ci, dim)) {\n"
+    "        float3 fg = (row == 0u && ci < h.fps_chars) ? h.color.rgb\n"
+    "                  : (row >= 2u) ? float3(1.00, 0.80, 0.30) : float3(0.93, 0.95, 0.98);\n"
+    "        if (dim) fg = (row >= 2u) ? float3(0.72, 0.62, 0.42) : float3(0.52, 0.57, 0.65);\n"
     "        return float4(fg, 0.98 * edge_a);\n"
     "    }\n"
-    "    uint srow = 0, sci = 0;\n"
-    "    if (hud_hit(gp - int2(1, 1), h, srow, sci)) {\n"
+    // The shader queue's progress: a thin bar under the last row.
+    "    if (h.bar_on != 0u && gp.y >= 39 && gp.y < 41 && gp.x >= 0 && float(gp.x) < h.bar_w) {\n"
+    "        bool full = float(gp.x) < h.bar_w * h.bar_frac;\n"
+    "        return full ? float4(1.00, 0.80, 0.30, 0.95 * edge_a) : float4(1.0, 1.0, 1.0, 0.14 * edge_a);\n"
+    "    }\n"
+    "    uint srow = 0, sci = 0; bool sdim = false;\n"
+    "    if (hud_hit(gp - int2(1, 1), h, srow, sci, sdim)) {\n"
     "        return float4(0.0, 0.0, 0.0, 0.85 * edge_a);\n"
     "    }\n"
     "    return bg;\n"
@@ -1625,6 +1641,12 @@ static uint8_t hud_char_code(char ch)
     case 't': return 35;
     case 'u': return 36;
     case 'r': return 37;
+    case 'h': return 38;
+    case 'a': return 39;
+    case 'd': return 40;
+    case 'f': return 41;
+    case ':': return 42;
+    case 'E': return 43;
     default:  return 11;
     }
 }
@@ -1713,63 +1735,103 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
         }
     }
 
-    char row0[32], row1[32];
+    // Rows are text with '\x01' switching dim (labels, units) on and off.
+    char row0[48], row1[48], row2[48], row3[48];
     int fps_len = 8;
     if (disp_fps >= 0.0) {
         double f = disp_fps > 999.9 ? 999.9 : disp_fps;
         double m = disp_ms > 999.9 ? 999.9 : disp_ms;
-        fps_len = snprintf(row0, sizeof(row0), "%4.1f FPS", f);
-        if (fps_len < 0) fps_len = 8;
-        if (fps_len > 12) fps_len = 12;
-        snprintf(row0 + fps_len, sizeof(row0) - (size_t)fps_len, "%s | %4.1f ms", disp_fg ? " FG" : "", m);
+        fps_len = snprintf(row0, sizeof(row0), "%4.1f", f);
+        if (fps_len < 0 || fps_len > 8) fps_len = 5;
+        snprintf(row0 + fps_len, sizeof(row0) - (size_t)fps_len, "\x01 FPS%s | \x01%4.1f\x01 ms", disp_fg ? " FG" : "", m);
     } else {
-        snprintf(row0, sizeof(row0), "--.- FPS | --.- ms");
+        snprintf(row0, sizeof(row0), "--.-\x01 FPS | \x01--.-\x01 ms");
+        fps_len = 4;
     }
-    if (disp_cpu >= 0.0 && disp_ram_gb >= 0.0) {
-        double r = disp_ram_gb > 99.9 ? 99.9 : disp_ram_gb;
-        snprintf(row1, sizeof(row1), "CPU %3.0f%% | RAM %4.1fG", disp_cpu, r);
-    } else if (disp_ram_gb >= 0.0) {
-        double r = disp_ram_gb > 99.9 ? 99.9 : disp_ram_gb;
-        snprintf(row1, sizeof(row1), "CPU  --%% | RAM %4.1fG", r);
-    } else {
-        snprintf(row1, sizeof(row1), "CPU  --%% | RAM --.-G");
+    char cpu[8], ram[8];
+    if (disp_cpu >= 0.0) snprintf(cpu, sizeof(cpu), "%3.0f%%", disp_cpu); else snprintf(cpu, sizeof(cpu), " --%%");
+    if (disp_ram_gb >= 0.0) snprintf(ram, sizeof(ram), "%4.1fG", disp_ram_gb > 99.9 ? 99.9 : disp_ram_gb);
+    else snprintf(ram, sizeof(ram), "--.-G");
+    snprintf(row1, sizeof(row1), "\x01" "CPU\x01 %s\x01 | RAM\x01 %s", cpu, ram);
+
+    // The shader queue: a session runs from the first queued pipeline until
+    // the queue has been empty for 3 s. ETA from the last 20 s of progress.
+    static u64 sess_start = 0, sess_done0 = 0, empty_since = 0;
+    static u64 rate_t[48], rate_d[48];
+    static int rate_head = 0, rate_n = 0;
+    static u64 rate_last = 0;
+    u64 last_c = atomic_load(&hud_last_compile_ns);
+    u64 pipes_left = atomic_load(&hud_pipes_left);
+    u64 pipes_done = atomic_load(&hud_pipes_done);
+    int compiling = pipes_left > 0 || (atomic_load(&hud_compiles_active) > 0)
+        || (last_c > 0 && now > last_c && now - last_c < 750000000ull);
+    if (compiling) {
+        empty_since = 0;
+        if (sess_start == 0) { sess_start = now; sess_done0 = pipes_done; rate_n = 0; }
+    } else if (sess_start != 0) {
+        if (empty_since == 0) empty_since = now;
+        else if (now - empty_since > 3000000000ull) sess_start = 0;
+    }
+    if (sess_start != 0 && (rate_last == 0 || now - rate_last >= 500000000ull)) {
+        rate_last = now;
+        rate_t[rate_head] = now; rate_d[rate_head] = pipes_done;
+        rate_head = (rate_head + 1) % 48;
+        if (rate_n < 48) rate_n++;
+    }
+    row2[0] = row3[0] = 0;
+    float bar_frac = 0.0f;
+    if (compiling && sess_start != 0) {
+        u64 done_s = pipes_done > sess_done0 ? pipes_done - sess_done0 : 0;
+        snprintf(row2, sizeof(row2), "Shaders %llu\x01 left | \x01%llu\x01 done",
+                 (unsigned long long)pipes_left, (unsigned long long)done_s);
+        u64 spent = (now - sess_start) / 1000000000ull;
+        double rate = 0.0;
+        if (rate_n >= 4) {
+            int newest = (rate_head + 47) % 48, oldest = (rate_head + 48 - rate_n) % 48;
+            double dt = (double)(rate_t[newest] - rate_t[oldest]) * 1e-9;
+            if (dt > 0.5 && rate_d[newest] >= rate_d[oldest]) rate = (double)(rate_d[newest] - rate_d[oldest]) / dt;
+        }
+        char eta[16];
+        if (pipes_left == 0) snprintf(eta, sizeof(eta), "0:00");
+        else if (rate > 0.01) {
+            u64 s = (u64)((double)pipes_left / rate);
+            if (s >= 6000) snprintf(eta, sizeof(eta), "%llu:%02llu:%02llu", s / 3600, s / 60 % 60, s % 60);
+            else snprintf(eta, sizeof(eta), "%llu:%02llu", s / 60, s % 60);
+        } else snprintf(eta, sizeof(eta), "--:--");
+        snprintf(row3, sizeof(row3), "\x01" "spent\x01 %llu:%02llu\x01 | ETA\x01 %s",
+                 (unsigned long long)(spent / 60), (unsigned long long)(spent % 60), eta);
+        u64 all = done_s + pipes_left;
+        bar_frac = all ? (float)((double)done_s / (double)all) : 1.0f;
     }
 
     memset(hud, 0, sizeof(*hud));
-    uint32_t len0 = (uint32_t)strlen(row0);
-    uint32_t len1 = (uint32_t)strlen(row1);
-    if (len0 > 32) len0 = 32;
-    if (len1 > 32) len1 = 32;
-    for (uint32_t i = 0; i < len0; i++) hud->chars[i] = hud_char_code(row0[i]);
-    for (uint32_t i = 0; i < len1; i++) hud->chars[32u + i] = hud_char_code(row1[i]);
-    hud->count0 = len0;
-    hud->fps_chars = (uint32_t)fps_len;
-    hud->count1 = len1;
-
-    u64 last_c = atomic_load(&hud_last_compile_ns);
-    u64 waiting = atomic_load(&hud_waiting_pipelines);
-    int compiling = (waiting > 0)
-        || (atomic_load(&hud_compiles_active) > 0)
-        || (last_c > 0 && now > last_c && now - last_c < 750000000ull);
-    uint32_t len2 = 0;
-    if (compiling) {
-        char row2[32];
-        if (waiting > 0) {
-            snprintf(row2, sizeof(row2), "Compiling %llu", waiting);
-        } else {
-            snprintf(row2, sizeof(row2), "Compiling");
+    const char *rows[4] = { row0, row1, row2, row3 };
+    uint32_t lens[4] = { 0, 0, 0, 0 };
+    for (int r = 0; r < 4; r++) {
+        int dim = 0;
+        for (const char *c = rows[r]; *c && lens[r] < 32; c++) {
+            if (*c == '\x01') { dim = !dim; continue; }
+            uint8_t g = hud_char_code(*c);
+            if (dim || *c == '|') g |= 0x80;
+            hud->chars[32u * (uint32_t)r + lens[r]++] = g;
         }
-        len2 = (uint32_t)strlen(row2);
-        if (len2 > 32) len2 = 32;
-        for (uint32_t i = 0; i < len2; i++) hud->chars[64u + i] = hud_char_code(row2[i]);
     }
-    hud->count2 = len2;
+    hud->count0 = lens[0];
+    hud->fps_chars = (uint32_t)fps_len;
+    hud->count1 = lens[1];
+    hud->count2 = lens[2];
+    hud->count3 = lens[3];
 
-    uint32_t max_len = len0 > len1 ? len0 : len1;
-    if (len2 > max_len) max_len = len2;
+    uint32_t max_len = 0;
+    for (int r = 0; r < 4; r++) if (lens[r] > max_len) max_len = lens[r];
     float sc = (target_h >= 1200.0f) ? 4.0f : ((target_h >= 800.0f) ? 3.0f : 2.0f);
-    float box_w = ((float)(max_len * 6u - 1u) + 10.0f) * sc;
-    float box_h = ((len2 > 0 ? 27.0f : 17.0f) + 6.0f) * sc;
+    float text_w = (float)(max_len * 6u - 1u);
+    hud->bar_on = lens[2] > 0 ? 1u : 0u;
+    hud->bar_frac = bar_frac;
+    hud->bar_w = text_w;
+    // Padding 5 x 3 glyph pixels; rows 10 apart; the bar ends at 41.
+    float box_w = (text_w + 10.0f) * sc;
+    float box_h = ((lens[2] > 0 ? 41.0f : 17.0f) + 6.0f) * sc;
     float margin = 6.0f * sc;
     hud->rect[0] = margin;
     hud->rect[1] = margin;
@@ -2063,15 +2125,22 @@ static void present_fit_rect(
 // present is committed behind everything submitted before it. `cpu_ns` is
 // the time in this call, `waited_ns` the part of it spent waiting for a
 // drawable. Every `refit` frames the drawable size follows the window.
-struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns; };
+struct present_args {
+    u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns;
+    u64 capture_ptr, capture_len, captured;
+    u64 pipes_left, pipes_done, hud_hidden;
+};
 static NTSTATUS present(void *p)
 {
     struct present_args *a = p;
+    atomic_store(&hud_pipes_left, a->pipes_left);
+    atomic_store(&hud_pipes_done, a->pipes_done);
+    atomic_store(&hud_off, a->hud_hidden ? 1 : 0);
     @autoreleasepool {
         if (!layer) return 0;
         u64 start = now_ns();
-        u64 waiting = a->refit >> 1;
-        atomic_store(&hud_waiting_pipelines, waiting);
+        // Bit 0 asks for a refit; the bits above it are a pipeline count
+        // some callers pack in (the HUD reads `pipes_left` instead).
         if (a->refit & 1ull) fit_layer();
         u64 asked = now_ns();
         int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
@@ -2219,10 +2288,12 @@ static NTSTATUS present(void *p)
                                 // (MTLFXTemporalScaler), so pass 0 jitter to MTLFXFrameInterpolator.
                                 fg.jitterOffsetX = 0.0f;
                                 fg.jitterOffsetY = 0.0f;
-                                fg.deltaTime = dt;
-                                fg.nearPlane = 0.1f;
-                                fg.farPlane = 1000.0f;
-                                fg.fieldOfView = 60.0f;
+                                // Clamp deltaTime to sane playback bounds; prefer the title's simulation
+                                // frameTimeDelta when provided, falling back to host wall-clock EMA.
+                                fg.deltaTime = (fg_snap_dt > 0.0f) ? fg_snap_dt : dt;
+                                fg.nearPlane = fg_snap_near;
+                                fg.farPlane = fg_snap_far;
+                                fg.fieldOfView = fg_snap_fov_deg;
                                 fg.aspectRatio = (float)out_w / (float)out_h;
                                 fg.shouldResetHistory = (fg_need_reset || fg_snap_reset) ? YES : NO;
                                 fg.depthReversed = fg_snap_depth_rev ? YES : NO;
@@ -2273,7 +2344,7 @@ static NTSTATUS present(void *p)
                                     [ienc setFragmentTexture:OBJ(a->overlay) atIndex:0];
                                     [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                                 }
-                                if (fps_overlay_enabled() && fps_hud_pipeline) {
+                                if (fps_overlay_enabled() && fps_hud_pipeline && !atomic_load(&hud_off)) {
                                     struct fps_hud_uniform ihud;
                                     fill_fps_hud(&ihud, (float)ivp.width, (float)ivp.height, 2, 1);
                                     [ienc setRenderPipelineState:fps_hud_pipeline];
@@ -2374,7 +2445,7 @@ static NTSTATUS present(void *p)
                 [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             }
         }
-        if (fps_overlay_enabled() && fps_hud_pipeline) {
+        if (fps_overlay_enabled() && fps_hud_pipeline && !atomic_load(&hud_off)) {
             struct fps_hud_uniform hud;
             fill_fps_hud(&hud, (float)vp.width, (float)vp.height, fg_paced_real ? 0 : 1, fg_paced_real);
             [encoder setRenderPipelineState:fps_hud_pipeline];
@@ -2386,6 +2457,20 @@ static NTSTATUS present(void *p)
         rfence_armed = 0;
         render_barrier_pending = 0;
         [encoder endEncoding];
+        id<MTLBuffer> capture = nil;
+        NSUInteger capture_row = target.width * 4;
+        NSUInteger capture_pitch = (capture_row + 255) & ~(NSUInteger)255;
+        if (a->capture_ptr && capture_row * target.height <= a->capture_len && !target.framebufferOnly) {
+            capture = [device newBufferWithLength:capture_pitch * target.height options:MTLResourceStorageModeShared];
+            if (capture) {
+                id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+                [blit waitForFence:fence];
+                [blit copyFromTexture:target sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                           sourceSize:MTLSizeMake(target.width, target.height, 1)
+                             toBuffer:capture destinationOffset:0 destinationBytesPerRow:capture_pitch destinationBytesPerImage:0];
+                [blit endEncoding];
+            }
+        }
         int st_on = stats_enabled();
         u64 shown = a->frame;
         double committed = CACurrentMediaTime(), prev_committed = last_commit_at;
@@ -2410,6 +2495,16 @@ static NTSTATUS present(void *p)
         maintain_residency_on_present(a->frame);
         stats_maybe_report_locked();
         pthread_mutex_unlock(&submit_lock);
+        if (capture) {
+            [commands waitUntilCompleted];
+            if (commands.status == MTLCommandBufferStatusCompleted) {
+                char *out = (char *)(uintptr_t)a->capture_ptr;
+                const char *in = capture.contents;
+                for (NSUInteger y = 0; y < target.height; y++)
+                    memcpy(out + y * capture_row, in + y * capture_pitch, capture_row);
+                a->captured = 1;
+            }
+        }
         a->width = target.width;
         a->height = target.height;
         a->cpu_ns = now_ns() - start;

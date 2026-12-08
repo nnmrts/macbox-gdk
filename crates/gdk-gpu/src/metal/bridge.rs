@@ -225,6 +225,7 @@ pub(crate) struct InitArgs {
 #[repr(C)]
 pub(crate) struct LayerArgs {
     pub(crate) hwnd: u64,
+    pub(crate) capture_enabled: u64,
     pub(crate) ok: u64,
     pub(crate) width: u64,
     pub(crate) height: u64,
@@ -245,6 +246,15 @@ pub(crate) struct PresentArgs {
     pub(crate) height: u64,
     pub(crate) cpu_ns: u64,
     pub(crate) waited_ns: u64,
+    pub(crate) capture_ptr: u64,
+    pub(crate) capture_len: u64,
+    pub(crate) captured: u64,
+    /// Pipelines queued and not made yet, and made so far this run (for the
+    /// FPS overlay's compile line).
+    pub(crate) pipes_left: u64,
+    pub(crate) pipes_done: u64,
+    /// Nonzero: draw no FPS overlay (toggled with F1).
+    pub(crate) hud_hidden: u64,
 }
 
 #[repr(C)]
