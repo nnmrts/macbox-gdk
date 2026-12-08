@@ -151,6 +151,11 @@ d MACBOX_INPUT_LATCH 1
 d MACBOX_INPUT_REFOCUS 1
 d MACBOX_KEYMAP pc
 d MACBOX_TEXTURE_BACK 1
+# Commit the command buffer (and wait for the GPU) before this indirect
+# compute dispatch: its group count is filled in by GPU passes just before
+# it, and in the same command buffer it ran with a stale count, so distant
+# trees lost their geometry in random frames.
+d MACBOX_DRAIN_BEFORE 4fb41636
 
 # Convert POSIX /... path env vars to Wine Z:\... paths for gdk-run.exe.
 for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DIR MACBOX_BCPACK_TABLES MACBOX_CONFIG; do
