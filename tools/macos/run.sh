@@ -93,6 +93,11 @@ if [ "$MACBOX_GPU" = metal ]; then
     d MACBOX_METAL_DLL "$(winpath "$STUB")"
     d MACBOX_MSC_LIB "$WINE_LIB/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
     d MACBOX_METAL_CACHE "$HOME/Library/Caches/macbox-gdk/metal-cache"
+    # The installed CrossOver loader shares Metal's archive scratch directory
+    # with other titles. Keep reading warm shards without contributing writes.
+    case "$(/bin/realpath "$WINE")" in
+        *.app/Contents/SharedSupport/CrossOver/*) d MACBOX_METAL_ARCHIVE_WRITE 0 ;;
+    esac
     d MACBOX_UNIX_WATCH 1
     d MACBOX_METAL_RETINA 0
     d MACBOX_METAL_RT_COMPRESS 0
@@ -112,14 +117,6 @@ if [ "$MACBOX_GPU" = metal ] && [ "${HOST_RAM_BYTES:-0}" -gt 0 ] 2>/dev/null; th
         d MACBOX_METAL_MAX_TEX_DIM 128
         d MACBOX_WINDOW_MAX 1280x720
         d MACBOX_METALFX_FG 0
-    else
-        case "$CPU_BRAND" in
-            *"Apple M"[3-9]*|*"Apple M"[1-9][0-9]*)
-                d MACBOX_METAL_HW_RT 1
-                d MACBOX_METAL_HW_RT_SHADERS 1
-                d MACBOX_METAL_HW_RT_ALL 1
-                ;;
-        esac
     fi
 fi
 
