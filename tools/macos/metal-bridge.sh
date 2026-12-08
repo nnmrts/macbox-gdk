@@ -1859,6 +1859,7 @@ static id<MTLTexture> fg_interp_out;
 static u64 fg_out_w, fg_out_h, fg_out_fmt, fg_out_usage;
 static NSUInteger fg_snap_w, fg_snap_h;
 static float fg_snap_mv_sx = 1.0f, fg_snap_mv_sy = 1.0f;
+static float fg_snap_near = 0.1f, fg_snap_far = 1000.0f, fg_snap_fov_deg = 60.0f, fg_snap_dt = 0.0f;
 static int fg_snap_depth_rev = 1;
 static int fg_snap_reset = 0;
 static u64 fg_prev_time_ns;
@@ -3730,7 +3731,7 @@ struct mfx_finish_args { uint32_t w, h; float sharpness, pad; };
 
 static id<MTLComputePipelineState> mfx_finish_pipeline(int idx)
 {
-    static id<MTLComputePipelineState> pipelines[3];
+    static id<MTLComputePipelineState> pipelines[4];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
@@ -3786,18 +3787,28 @@ static id<MTLComputePipelineState> mfx_finish_pipeline(int idx)
             "    float e = src.read(uint2(0u, 0u)).r;\n"
             "    if (!isfinite(e) || e <= 0.0f) e = 1.0f;\n"
             "    dst.write(half4(half(clamp(e, 1e-4f, 65504.0f)), 0.0h, 0.0h, 1.0h), uint2(0u, 0u));\n"
+            "}\n"
+            "kernel void mfx_combine_reactive(texture2d<float, access::read> a [[texture(0)]],\n"
+            "                                 texture2d<float, access::read> b [[texture(1)]],\n"
+            "                                 texture2d<float, access::write> dst [[texture(2)]],\n"
+            "                                 uint2 p [[thread_position_in_grid]]) {\n"
+            "    if (p.x >= dst.get_width() || p.y >= dst.get_height()) return;\n"
+            "    float va = (p.x < a.get_width() && p.y < a.get_height()) ? a.read(p).r : 0.0f;\n"
+            "    float vb = (p.x < b.get_width() && p.y < b.get_height()) ? b.read(p).r : 0.0f;\n"
+            "    float v = max(isfinite(va) ? va : 0.0f, isfinite(vb) ? vb : 0.0f);\n"
+            "    dst.write(float4(clamp(v, 0.0f, 1.0f), 0.0f, 0.0f, 1.0f), p);\n"
             "}\n";
         NSError *error = nil;
         id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&error];
-        NSString *names[3] = { @"mfx_finish", @"mfx_finish_rgb9e5", @"mfx_copy_exposure" };
-        for (int i = 0; i < 3; i++) {
+        NSString *names[4] = { @"mfx_finish", @"mfx_finish_rgb9e5", @"mfx_copy_exposure", @"mfx_combine_reactive" };
+        for (int i = 0; i < 4; i++) {
             id<MTLFunction> f = [lib newFunctionWithName:names[i]];
             if (f) pipelines[i] = [device newComputePipelineStateWithFunction:f error:&error];
             if (!pipelines[i]) fprintf(stderr, "macbox_metal: mfx finish (%s): %s\n",
                 names[i].UTF8String, error.localizedDescription.UTF8String ?: "?");
         }
     });
-    return (idx >= 0 && idx < 3) ? pipelines[idx] : nil;
+    return (idx >= 0 && idx < 4) ? pipelines[idx] : nil;
 }
 
 // Cached MetalFX scaler + private intermediate textures (guarded by submit_lock).
@@ -3818,6 +3829,8 @@ static struct mfx_spatial_key mfx_spatial_k;
 static id<MTLTexture> mfx_out;
 static NSUInteger mfx_out_w, mfx_out_h;
 static MTLTextureUsage mfx_out_usage;
+static id<MTLTexture> mfx_reactive;
+static u64 mfx_reactive_w, mfx_reactive_h, mfx_reactive_fmt, mfx_reactive_usage;
 static id<MTLTexture> mfx_exp;
 
 // MetalFX temporal upscaling needs a process with a valid code signature.
@@ -5637,7 +5650,7 @@ static NTSTATUS submit(void *p)
                 break;
             }
             case K_TEMPORAL_UPSCALE: {
-                if (len != 15) { ok = 0; break; }
+                if (len != 17) { ok = 0; break; }
                 id<MTLTexture> color_tex = o[0] ? OBJ(o[0]) : nil;
                 id<MTLTexture> depth_tex = o[1] ? OBJ(o[1]) : nil;
                 id<MTLTexture> motion_tex = o[2] ? OBJ(o[2]) : nil;
@@ -5656,6 +5669,11 @@ static NTSTATUS submit(void *p)
                 float pre_exp = as_float(o[11] & 0xffffffffull);
                 float sharpness = as_float(o[11] >> 32);
                 u64 uflags = o[12];
+                id<MTLTexture> trans_tex = o[13] ? OBJ(o[13]) : nil;
+                float cam_near = as_float(o[14] & 0xffffffffull);
+                float cam_far = as_float(o[14] >> 32);
+                float cam_fov_rad = as_float(o[15] & 0xffffffffull);
+                float frame_time_ms = as_float(o[15] >> 32);
                 int umode = (int)((uflags >> 18) & 3ull); // 0=temporal, 1=spatial, 2=bilinear
                 int reset = (uflags & (1ull << 16)) != 0;
                 int enable_sharpen = (uflags & (1ull << 17)) != 0;
@@ -5708,13 +5726,26 @@ static NTSTATUS submit(void *p)
                     int disp_mv = (uflags & 0x2ull) != 0;
                     int jit_mv = (uflags & 0x4ull) != 0;
                     int dyn_res = ((uflags & 0x40ull) != 0) || in_w != color_view.width || in_h != color_view.height;
-                    int use_reactive = reactive_tex != nil && reactive_tex.width >= in_w && reactive_tex.height >= in_h;
+                    int has_r = reactive_tex != nil && (reactive_tex.usage & MTLTextureUsageShaderRead) != 0
+                        && reactive_tex.width >= in_w && reactive_tex.height >= in_h;
+                    int has_t = trans_tex != nil && (trans_tex.usage & MTLTextureUsageShaderRead) != 0
+                        && trans_tex.width >= in_w && trans_tex.height >= in_h;
+                    id<MTLTexture> eff_reactive = nil;
+                    int combine_reactive = 0;
+                    if (has_r && !has_t && reactive_tex.width == color_view.width && reactive_tex.height == color_view.height) {
+                        eff_reactive = reactive_tex;
+                    } else if (!has_r && has_t && trans_tex.width == color_view.width && trans_tex.height == color_view.height) {
+                        eff_reactive = trans_tex;
+                    } else if (has_r || has_t) {
+                        combine_reactive = 1;
+                    }
+                    int use_reactive = (eff_reactive != nil || combine_reactive);
                     struct mfx_temporal_key want;
                     memset(&want, 0, sizeof(want));
                     want.color_fmt = color_view.pixelFormat;
                     want.depth_fmt = depth_tex.pixelFormat;
                     want.motion_fmt = motion_tex.pixelFormat;
-                    want.reactive_fmt = use_reactive ? reactive_tex.pixelFormat : MTLPixelFormatInvalid;
+                    want.reactive_fmt = combine_reactive ? MTLPixelFormatR8Unorm : (eff_reactive ? eff_reactive.pixelFormat : MTLPixelFormatInvalid);
                     want.in_w = color_view.width;
                     want.in_h = color_view.height;
                     want.out_w = out_w;
@@ -5778,11 +5809,34 @@ static NTSTATUS submit(void *p)
                                 req_reactive = ((MTLTextureUsage (*)(id, SEL))objc_msgSend)(mfx_temporal, @selector(reactiveTextureUsage));
                             }
                         }
+                        if (!cb_retain) cb_retain = [NSMutableArray new];
+                        if (combine_reactive) {
+                            eff_reactive = mfx_ensure_private_tex(
+                                &mfx_reactive, &mfx_reactive_w, &mfx_reactive_h, &mfx_reactive_fmt, &mfx_reactive_usage,
+                                want.in_w, want.in_h, MTLPixelFormatR8Unorm,
+                                MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | req_reactive, cb_retain);
+                            id<MTLComputePipelineState> cp = eff_reactive ? mfx_finish_pipeline(3) : nil;
+                            if (cp) {
+                                COMPUTE
+                                if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                                [compute setComputePipelineState:cp];
+                                RESET_COMPUTE_CACHE();
+                                [compute setTexture:(has_r ? reactive_tex : trans_tex) atIndex:0];
+                                [compute setTexture:(has_t ? trans_tex : reactive_tex) atIndex:1];
+                                [compute setTexture:eff_reactive atIndex:2];
+                                [compute dispatchThreadgroups:MTLSizeMake((want.in_w + 7) / 8, (want.in_h + 7) / 8, 1)
+                                        threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                                compute_dirty |= 2;
+                                compute_wrote_since_enc = 1;
+                            } else {
+                                eff_reactive = nil;
+                                use_reactive = 0;
+                            }
+                        }
                         int usage_ok = ((color_view.usage & mfx_temporal.colorTextureUsage) == mfx_temporal.colorTextureUsage)
                             && ((depth_tex.usage & mfx_temporal.depthTextureUsage) == mfx_temporal.depthTextureUsage)
                             && ((motion_tex.usage & mfx_temporal.motionTextureUsage) == mfx_temporal.motionTextureUsage)
-                            && (!use_reactive || (reactive_tex.usage & req_reactive) == req_reactive);
-                        if (!cb_retain) cb_retain = [NSMutableArray new];
+                            && (!use_reactive || (eff_reactive && (eff_reactive.usage & req_reactive) == req_reactive));
                         id<MTLTexture> out_tex = usage_ok ? ensure_mfx_out(out_w, out_h, mfx_temporal.outputTextureUsage, cb_retain) : nil;
                         if (out_tex) {
                             id<MTLTexture> exp_r16 = nil;
@@ -5814,7 +5868,7 @@ static NTSTATUS submit(void *p)
                             mfx_temporal.motionTexture = motion_tex;
                             mfx_temporal.outputTexture = out_tex;
                             mfx_temporal.exposureTexture = auto_exp ? nil : exp_r16;
-                            mfx_temporal.reactiveMaskTexture = use_reactive ? reactive_tex : nil;
+                            mfx_temporal.reactiveMaskTexture = (use_reactive && eff_reactive) ? eff_reactive : nil;
                             mfx_temporal.inputContentWidth = in_w;
                             mfx_temporal.inputContentHeight = in_h;
                             mfx_temporal.jitterOffsetX = (isfinite(jx) ? jx : 0.0f) * env_j_sign_x;
@@ -5874,16 +5928,18 @@ static NTSTATUS submit(void *p)
                         }
                     }
                 }
-                // Snapshot exact depth (as R32Float) and motion vectors for live
+                // Snapshot active-content depth (as R32Float) and motion vectors for live
                 // MetalFX Frame Interpolation (`MACBOX_METALFX_FG=1`) before later
                 // passes can reuse or clear those transient textures. Keep the largest
                 // viewport snapshot per frame so smaller secondary passes don't clobber it.
-                if (mfx_fg_enabled && mfx_fg_ok && depth_tex && motion_tex
-                    && depth_tex.width == motion_tex.width && depth_tex.height == motion_tex.height
-                    && depth_tex.width >= 64 && depth_tex.height >= 64) {
-                    NSUInteger sw = depth_tex.width, sh = depth_tex.height;
+                if (mfx_fg_enabled && mfx_fg_ok && depth_tex && motion_tex) {
+                    NSUInteger sw = (in_w >= 64 && in_w <= depth_tex.width && in_w <= motion_tex.width) ? in_w : depth_tex.width;
+                    NSUInteger sh = (in_h >= 64 && in_h <= depth_tex.height && in_h <= motion_tex.height) ? in_h : depth_tex.height;
+                    int dims_ok = sw >= 64 && sh >= 64
+                        && depth_tex.width >= sw && depth_tex.height >= sh
+                        && motion_tex.width >= sw && motion_tex.height >= sh;
                     int snap_active = atomic_load_explicit(&fg_snap_valid, memory_order_acquire);
-                    if (!snap_active || (u64)sw * (u64)sh >= (u64)fg_snap_w * (u64)fg_snap_h) {
+                    if (dims_ok && (!snap_active || (u64)sw * (u64)sh >= (u64)fg_snap_w * (u64)fg_snap_h)) {
                         if (!cb_retain) cb_retain = [NSMutableArray new];
                         id<MTLTexture> snap_d = mfx_ensure_private_tex(
                             &fg_depth_r32f, &fg_depth_w, &fg_depth_h, &fg_depth_fmt, &fg_depth_usage,
@@ -5929,6 +5985,23 @@ static NTSTATUS submit(void *p)
                                 fg_snap_mv_sy = (isfinite(mvy) ? mvy : 1.0f) * env_mv_sign_y;
                                 fg_snap_depth_rev = (uflags & 0x8ull) != 0 ? 1 : 0;
                                 fg_snap_reset = reset ? 1 : 0;
+                                float n = cam_near, f = cam_far;
+                                if (fg_snap_depth_rev && (!isfinite(n) || (isfinite(f) && n > f))) {
+                                    float tmp = n;
+                                    n = f;
+                                    f = tmp;
+                                }
+                                if (!isfinite(n) || n <= 0.0f) n = 0.1f;
+                                if (!isfinite(f) || f <= n) f = fmaxf(n * 10000.0f, 1000.0f);
+                                if (f > 100000.0f) f = 100000.0f;
+                                float fov_deg = isfinite(cam_fov_rad) ? (cam_fov_rad * 57.2957795f) : 60.0f;
+                                if (!isfinite(fov_deg) || fov_deg < 1.0f || fov_deg > 179.0f) fov_deg = 60.0f;
+                                float s_dt = (isfinite(frame_time_ms) && frame_time_ms >= 1.0f && frame_time_ms <= 250.0f)
+                                    ? (frame_time_ms * 0.001f) : 0.0f;
+                                fg_snap_near = n;
+                                fg_snap_far = f;
+                                fg_snap_fov_deg = fov_deg;
+                                fg_snap_dt = s_dt;
                                 atomic_store_explicit(&fg_snap_valid, 1, memory_order_release);
                             }
                         }

@@ -2869,6 +2869,7 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
     let motion = opt_tex(desc.motion);
     let exposure = opt_tex(desc.exposure);
     let reactive = opt_tex(desc.reactive);
+    let transparency = opt_tex(desc.transparency);
     static LOGGED: std::sync::Once = std::sync::Once::new();
     LOGGED.call_once(|| {
         tracing::info!(
@@ -2881,6 +2882,7 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
             motion_fmt = motion.as_ref().map(|t| t.format),
             exposure_fmt = exposure.as_ref().map(|t| t.format),
             reactive_fmt = reactive.as_ref().map(|t| t.format),
+            transparency_fmt = transparency.as_ref().map(|t| t.format),
             mv_scale = ?desc.mv_scale,
             pre_exposure = desc.pre_exposure,
             sharpness = desc.sharpness,
@@ -2894,6 +2896,7 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
         if motion.is_some() { r.flush_clears_for(desc.motion); }
         if exposure.is_some() { r.flush_clears_for(desc.exposure); }
         if reactive.is_some() { r.flush_clears_for(desc.reactive); }
+        if transparency.is_some() { r.flush_clears_for(desc.transparency); }
         r.flush_clears_for(desc.output);
         r.end_pass();
         r.flush_compute_wave();
@@ -2905,6 +2908,7 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
         if let Some(ref m) = motion { r.fresh(m); }
         if let Some(ref e) = exposure { r.fresh(e); }
         if let Some(ref rx) = reactive { r.fresh(rx); }
+        if let Some(ref tr) = transparency { r.fresh(tr); }
         r.current.stream.barrier();
         r.current.stream.temporal_upscale(
             color.handle,
@@ -2912,6 +2916,7 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
             motion.as_ref().map_or(0, |t| t.handle),
             exposure.as_ref().map_or(0, |t| t.handle),
             reactive.as_ref().map_or(0, |t| t.handle),
+            transparency.as_ref().map_or(0, |t| t.handle),
             target.handle,
             desc.input_size,
             desc.output_size,
@@ -2920,6 +2925,10 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
             desc.mv_scale,
             desc.pre_exposure,
             desc.sharpness,
+            desc.camera_near,
+            desc.camera_far,
+            desc.camera_fov_rad,
+            desc.frame_time_ms,
             desc.flags,
         );
         r.current.stream.barrier();
@@ -2929,6 +2938,7 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
         if let Some(m) = motion { r.current.keep.push(m); }
         if let Some(e) = exposure { r.current.keep.push(e); }
         if let Some(rx) = reactive { r.current.keep.push(rx); }
+        if let Some(tr) = transparency { r.current.keep.push(tr); }
         r.current.keep.push(target);
         r.note_texback(desc.output);
     });

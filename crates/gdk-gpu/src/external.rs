@@ -55,6 +55,7 @@ pub struct TemporalUpscale {
     pub motion: *const Object,
     pub exposure: *const Object,
     pub reactive: *const Object,
+    pub transparency: *const Object,
     pub output: *const Object,
     pub input_size: [u32; 2],
     pub output_size: [u32; 2],
@@ -63,6 +64,10 @@ pub struct TemporalUpscale {
     pub mv_scale: [f32; 2],
     pub pre_exposure: f32,
     pub sharpness: f32,
+    pub camera_near: f32,
+    pub camera_far: f32,
+    pub camera_fov_rad: f32,
+    pub frame_time_ms: f32,
     pub flags: u64,
 }
 

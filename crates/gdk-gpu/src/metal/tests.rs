@@ -1230,6 +1230,7 @@ fn temporal_upscale_runs_metalfx_and_packs_rgb9e5() {
             motion.handle,
             0,
             0,
+            0,
             dst.handle,
             [in_w, in_h],
             [out_w, out_h],
@@ -1238,6 +1239,10 @@ fn temporal_upscale_runs_metalfx_and_packs_rgb9e5() {
             [1.0, 1.0],
             1.0,
             0.0,
+            0.1,
+            1000.0,
+            1.0472,
+            16.67,
             flags,
         );
     }
@@ -1310,6 +1315,7 @@ fn temporal_upscale_after_render_pass_with_depth32_stencil8() {
             motion.handle,
             0,
             0,
+            0,
             dst.handle,
             [in_w, in_h],
             [out_w, out_h],
@@ -1318,6 +1324,10 @@ fn temporal_upscale_after_render_pass_with_depth32_stencil8() {
             [1.0, 1.0],
             1.0,
             0.0,
+            0.1,
+            1000.0,
+            1.0472,
+            16.67,
             flags,
         );
     }
@@ -1931,6 +1941,7 @@ fn metalfx_temporal_to_interpolator_chain_works() {
             motion_t.handle,
             0,
             0,
+            0,
             curr_h,
             [IW, IH],
             [OW, OH],
@@ -1939,6 +1950,10 @@ fn metalfx_temporal_to_interpolator_chain_works() {
             [1.0, 1.0],
             1.0,
             0.0,
+            0.1,
+            1000.0,
+            1.0472,
+            16.67,
             tflags,
         );
         // Stage 2: MTLFXFrameInterpolator interpolates prev_h -> curr_h at 640x360 using 320x180 depth+MV
@@ -2111,5 +2126,93 @@ fn a_depth_stencil_textures_depth_plane_copies_into_a_depth_texture_through_a_bu
     assert!(words[back..back + texels].iter().all(|&x| x == want), "the depth texture it was copied into");
     for handle in [ds.handle, d.handle, wrapped.handle] {
         m.release(handle);
+    }
+}
+
+#[test]
+fn temporal_upscale_dynamic_res_with_combined_reactive_and_transparency() {
+    let Some(m) = bridge("temporal_upscale_dynamic_res_with_combined_reactive_and_transparency") else { return };
+    let (max_w, max_h) = (96u32, 96u32);
+    let (in_w, in_h) = (64u32, 64u32);
+    let (out_w, out_h) = (128u32, 128u32);
+    let color = m.texture(TextureArgs {
+        kind: texture::kind::TWO, format: format::mtl::RGBA16_FLOAT, width: u64::from(max_w), height: u64::from(max_h), usage: 1, storage: 0,
+        ..Default::default()
+    }).expect("color");
+    let depth = m.texture(TextureArgs {
+        kind: texture::kind::TWO, format: format::mtl::R32_FLOAT, width: u64::from(max_w), height: u64::from(max_h), usage: 1, storage: 0,
+        ..Default::default()
+    }).expect("depth");
+    let motion = m.texture(TextureArgs {
+        kind: texture::kind::TWO, format: format::mtl::RG16_FLOAT, width: u64::from(max_w), height: u64::from(max_h), usage: 1, storage: 0,
+        ..Default::default()
+    }).expect("motion");
+    let reactive = m.texture(TextureArgs {
+        kind: texture::kind::TWO, format: format::mtl::R8_UNORM, width: u64::from(in_w), height: u64::from(in_h), usage: 1, storage: 0,
+        ..Default::default()
+    }).expect("reactive");
+    let transparency = m.texture(TextureArgs {
+        kind: texture::kind::TWO, format: format::mtl::R8_UNORM, width: u64::from(max_w), height: u64::from(max_h), usage: 1, storage: 0,
+        ..Default::default()
+    }).expect("transparency");
+    let dst = m.texture(TextureArgs {
+        kind: texture::kind::TWO, format: format::mtl::RGBA16_FLOAT, width: u64::from(out_w), height: u64::from(out_h), usage: 1 | 2, storage: 0,
+        ..Default::default()
+    }).expect("dst");
+
+    let mut color_px = vec![0u16; (max_w * max_h * 4) as usize];
+    for px in color_px.chunks_exact_mut(4) {
+        px.copy_from_slice(&[0x3c00, 0x3800, 0x3400, 0x3c00]);
+    }
+    let mut depth_px = vec![0.5f32; (max_w * max_h) as usize];
+    let mut motion_px = vec![0u16; (max_w * max_h * 2) as usize];
+    let mut reactive_px = vec![0x40u8; (in_w * in_h) as usize];
+    let mut trans_px = vec![0x80u8; (max_w * max_h) as usize];
+    m.texture_region(color.handle, true, (max_w, max_h), color_px.as_mut_ptr().cast(), (max_w * 8) as usize);
+    m.texture_region(depth.handle, true, (max_w, max_h), depth_px.as_mut_ptr().cast(), (max_w * 4) as usize);
+    m.texture_region(motion.handle, true, (max_w, max_h), motion_px.as_mut_ptr().cast(), (max_w * 4) as usize);
+    m.texture_region(reactive.handle, true, (in_w, in_h), reactive_px.as_mut_ptr().cast(), in_w as usize);
+    m.texture_region(transparency.handle, true, (max_w, max_h), trans_px.as_mut_ptr().cast(), max_w as usize);
+
+    let errors_before = m.errors();
+    let mut commands = Stream::default();
+    for (frame, jitter) in [(0usize, [0.0f32, 0.0]), (1, [0.25, -0.1667])] {
+        let flags = (0x01u64 | 0x08 | 0x20 | 0x40) | (u64::from(frame == 0) << 16);
+        commands.temporal_upscale(
+            color.handle,
+            depth.handle,
+            motion.handle,
+            0,
+            reactive.handle,
+            transparency.handle,
+            dst.handle,
+            [in_w, in_h],
+            [out_w, out_h],
+            [max_w, max_h],
+            jitter,
+            [1.0, 1.0],
+            1.0,
+            0.0,
+            1000.0,
+            0.1,
+            1.0472,
+            16.67,
+            flags,
+        );
+    }
+    let serial = m.submit(&mut commands).expect("submit dyn-res temporal upscale");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "dyn-res temporal upscale timed out");
+    assert_eq!(m.errors(), errors_before, "dyn-res temporal upscale produced GPU errors");
+
+    let mut out_px = vec![0u16; (out_w * out_h * 4) as usize];
+    m.texture_region(dst.handle, false, (out_w, out_h), out_px.as_mut_ptr().cast(), (out_w * 8) as usize);
+    let idx = (64 * out_w + 64) as usize * 4;
+    // Half-float 1.0 is 0x3c00, 0.5 is 0x3800, 0.25 is 0x3400.
+    assert!(out_px[idx] >= 0x3b00 && out_px[idx] <= 0x3d00, "unexpected R={:#x}", out_px[idx]);
+    assert!(out_px[idx + 1] >= 0x3700 && out_px[idx + 1] <= 0x3900, "unexpected G={:#x}", out_px[idx + 1]);
+    assert!(out_px[idx + 2] >= 0x3300 && out_px[idx + 2] <= 0x3500, "unexpected B={:#x}", out_px[idx + 2]);
+
+    for h in [color.handle, depth.handle, motion.handle, reactive.handle, transparency.handle, dst.handle] {
+        m.release(h);
     }
 }

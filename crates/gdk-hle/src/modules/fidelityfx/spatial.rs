@@ -209,6 +209,7 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
             motion: d.resources[2].resource.cast(),
             exposure: d.resources[3].resource.cast(),
             reactive: d.resources[4].resource.cast(),
+            transparency: d.resources[5].resource.cast(),
             output: d.resources[6].resource.cast(),
             input_size: input,
             output_size: output,
@@ -217,6 +218,10 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
             mv_scale: [f32::from_bits(d.rest[2]), f32::from_bits(d.rest[3])],
             pre_exposure: f32::from_bits(d.rest[11]),
             sharpness: f32::from_bits(d.rest[9]),
+            frame_time_ms: f32::from_bits(d.rest[10]),
+            camera_near: f32::from_bits(d.rest[13]),
+            camera_far: f32::from_bits(d.rest[14]),
+            camera_fov_rad: f32::from_bits(d.rest[15]),
             flags,
         };
         if !gdk_gpu::external::temporal_upscale(d.list.cast(), &udesc) {
