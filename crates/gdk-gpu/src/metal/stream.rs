@@ -497,6 +497,7 @@ impl Stream {
         motion: Handle,
         exposure: Handle,
         reactive: Handle,
+        transparency: Handle,
         dst: Handle,
         input: [u32; 2],
         output: [u32; 2],
@@ -505,6 +506,10 @@ impl Stream {
         mv_scale: [f32; 2],
         pre_exposure: f32,
         sharpness: f32,
+        camera_near: f32,
+        camera_far: f32,
+        camera_fov_rad: f32,
+        frame_time_ms: f32,
         flags: u64,
     ) {
         let pack_u32 = |lo: u32, hi: u32| u64::from(lo) | (u64::from(hi) << 32);
@@ -525,7 +530,9 @@ impl Stream {
                 pack_f32(mv_scale[0], mv_scale[1]),
                 pack_f32(pre_exposure, sharpness),
                 flags,
-                0,
+                transparency,
+                pack_f32(camera_near, camera_far),
+                pack_f32(camera_fov_rad, frame_time_ms),
             ],
         );
     }
