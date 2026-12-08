@@ -39,6 +39,14 @@ enum Cmd {
         /// The header from your own copy of the Microsoft GDK.
         header: PathBuf,
     },
+    /// Drive the game on macOS (`tools/macos/game/<command>.sh`): launch,
+    /// world, dock, photo, scene, burst, record, frames, intro, stop.
+    /// Without a command, lists them.
+    Game {
+        /// The script's name and its arguments.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -47,6 +55,7 @@ fn main() -> Result<()> {
         Cmd::Policy { staged } => policy::run(&root, staged),
         Cmd::WideStores { image } => wide_stores::run(&image),
         Cmd::GdkSlots { header } => gdk_slots::run(&root, &header),
+        Cmd::Game { args } => game(&root, &args),
         Cmd::InstallHooks => {
             let status = Command::new("git")
                 .args(["config", "core.hooksPath", ".githooks"])
@@ -61,6 +70,30 @@ fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Runs `tools/macos/game/<name>.sh` with the rest of `args`, or lists the
+/// scripts with their first comment line.
+fn game(root: &Path, args: &[String]) -> Result<()> {
+    let dir = root.join("tools/macos/game");
+    let Some((name, rest)) = args.split_first() else {
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .with_context(|| format!("reading {}", dir.display()))?
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".sh") && n != "lib.sh")
+            .collect();
+        names.sort();
+        for n in names {
+            let text = std::fs::read_to_string(dir.join(&n)).unwrap_or_default();
+            let usage = text.lines().nth(1).unwrap_or("").trim_start_matches("# ");
+            println!("{usage}");
+        }
+        return Ok(());
+    };
+    let script = dir.join(format!("{name}.sh"));
+    anyhow::ensure!(script.is_file(), "no game command `{name}` (cargo xtask game lists them)");
+    let status = Command::new("sh").arg(&script).args(rest).current_dir(root).status().context("running sh")?;
+    std::process::exit(status.code().unwrap_or(1));
 }
 
 fn workspace_root() -> PathBuf {
