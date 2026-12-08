@@ -190,6 +190,10 @@ d MACBOX_TEXTURE_BACK 1
 # it, and in the same command buffer it ran with a stale count, so distant
 # trees lost their geometry in random frames.
 d MACBOX_DRAIN_BEFORE 4fb41636
+# Game saves and persistent storage: never under Caches (the Wine prefix
+# lives there), which macOS or the user may clear.
+d MACBOX_DATA_DIR "$HOME/Library/Application Support/macbox-gdk/data"
+mkdir -p "$MACBOX_DATA_DIR"
 
 # Convert POSIX /... path env vars to Wine Z:\... paths for gdk-run.exe.
 for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DIR MACBOX_BCPACK_TABLES MACBOX_CONFIG MACBOX_KEYS_FILE MACBOX_CAPTURE MACBOX_AB_FILE; do
