@@ -458,6 +458,15 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And the minimum gathers of one program (`conservative_hiz`).
+    let key = if options.min_gather_samples {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"min gather samples");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the BVH tests that all miss (`MACBOX_BVH_MISS=1`); off, nothing.
     let key = if options.bvh_miss {
         let mut h = blake3::Hasher::new();
@@ -690,6 +699,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         lds_order: crate::mac_switches::lds_order(),
         halves_exchange: crate::mac_switches::exchange(),
         uav_size_level0: crate::mac_switches::uav_size_level0(),
+        min_gather_samples: false,
         halves_walk: crate::mac_switches::walk(),
         halves_across: crate::mac_switches::across(),
         wide_loads: crate::mac_switches::wide_loads(),
@@ -723,6 +733,28 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
 
 /// The translation of a console shader container, from the cache when
 /// there is one, and whether it came from there.
+/// Game-specific (`MACBOX_CONSERVATIVE_HIZ`, on unless `0`):
+/// the program that makes the first level of the occlusion depth pyramid
+/// takes 3x3 point taps of the depth per texel, which covers a texel's
+/// footprint only when the depth is exactly 3 times the pyramid (1536 wide
+/// for its 512). At other sizes (1280x720 into 512x256) a texel misses up to
+/// a column and a row of the pixels it covers and can hold a nearer depth
+/// than they do, so objects behind thin gaps (distant trees) may be culled
+/// on some frames and not others as the camera jitter moves them. Each tap
+/// read as the minimum of the 2x2 texels around it
+/// (`Options::min_gather_samples`) makes the 3x3 taps cover every pixel of
+/// the footprint (and a few beyond, which only keeps more objects).
+/// A minimum-reduction sampler would do the same, but D3DMetal ignores the
+/// reduction of this static sampler (measured: the level then matched plain
+/// bilinear filtering in every texel). Measured with it (3 runs each way,
+/// a still view): the leaves of a near tree no longer flicker.
+fn conservative_hiz(container: &[u8]) -> bool {
+    const BUILD: &str = "2dc60219";
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MACBOX_CONSERVATIVE_HIZ").is_none_or(|v| v != "0"))
+        && blake3::hash(container).to_hex().starts_with(BUILD)
+}
+
 pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
     host_shader_with(container, runtime_options())
 }
@@ -738,6 +770,10 @@ pub(crate) fn host_shader_with(
     options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(container);
     // Selective host FP16 allowlist/denylist (`MACBOX_F16_HOST` / `MACBOX_F16_HOST_DENY`).
     options.f16_host = crate::mac_switches::f16_host_for(container);
+    options.min_gather_samples = conservative_hiz(container);
+    if options.min_gather_samples {
+        tracing::info!("depth pyramid build: taps read as minimum gathers");
+    }
     // The whole-wave switch's LDS part, if a list leaves this program out.
     options.halves_whole_wave_no_lds =
         options.halves_whole_wave && !crate::mac_switches::whole_wave_lds_for(container);
