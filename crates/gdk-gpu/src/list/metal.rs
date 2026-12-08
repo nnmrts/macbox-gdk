@@ -368,9 +368,8 @@ pub(crate) struct Recording {
     pass_sref_dirty: bool,
     /// Bitmask of vertex buffer slots already emitted in the open render pass.
     pass_vb_valid: u32,
-    /// Whether the open render pass has emitted a barrier without
-    /// `BARRIER_NO_INDIRECT_BIT`, which stops the bridge's `K_PASS` clamp
-    /// lookahead and requires closing the pass before a graphics indirect call.
+    /// True when a barrier that may synchronize indirect argument buffers
+    /// (without `BARRIER_NO_INDIRECT_BIT`) was emitted inside the open pass.
     pass_saw_ind_barrier: bool,
     /// Epoch-validated per-segment wrap & root-view translation caches (cleared
     /// on segment close or `unmap_epoch` change so every hit is already pinned
@@ -910,19 +909,21 @@ impl Recording {
         self.pass_saw_ind_barrier = false;
     }
 
-    /// Emits a scoped barrier and notes if an open render pass now contains a
-    /// barrier without `BARRIER_NO_INDIRECT_BIT`, blocking `K_PASS` lookahead.
+    /// Emits a scoped barrier (see [`Self::emit_barrier_with_res`], which
+    /// notes a barrier without `BARRIER_NO_INDIRECT_BIT` inside a pass).
     fn emit_pass_barrier(&mut self, flags: u64) {
-        self.current.stream.barrier_scoped(flags);
-        if self.pass.is_some() && (flags & crate::metal::Stream::BARRIER_NO_INDIRECT_BIT) == 0 {
-            self.pass_saw_ind_barrier = true;
-        }
+        self.emit_barrier_with_res(flags, &[]);
     }
 
-    /// Closes the open render pass before a graphics indirect call if an
-    /// intra-pass barrier without `BARRIER_NO_INDIRECT_BIT` would otherwise
-    /// prevent `K_PASS` indirect-argument clamping from reaching it.
+    /// As [`Self::prepare_render_indirect`].
     fn split_pass_for_indirect(&mut self) {
+        self.prepare_render_indirect();
+    }
+
+    /// Closes an open render pass before an indirect draw if a barrier that
+    /// blocks `K_PASS` indirect-clamp hoisting ran inside the pass, so the
+    /// reopened pass clamps the indirect arguments after the barrier.
+    fn prepare_render_indirect(&mut self) {
         if self.pass_saw_ind_barrier {
             self.end_pass();
         }
@@ -1192,6 +1193,9 @@ impl Recording {
     }
 
     fn emit_barrier_with_res(&mut self, flags: u64, res: &[(Handle, Option<(u64, u64)>)]) {
+        if self.pass.is_some() && flags & Stream::BARRIER_NO_INDIRECT_BIT == 0 {
+            self.pass_saw_ind_barrier = true;
+        }
         if !res.is_empty() && res.len() <= 8 {
             let mut handles = [0u64; 8];
             for (i, &(h, _)) in res.iter().enumerate() {
@@ -3459,7 +3463,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                 }
             } else {
                 r.flush_compute_wave();
-                r.emit_pass_barrier(flags);
+                r.emit_barrier_with_res(flags, &[]);
             }
         }
         if !syncs.is_empty() {
@@ -3490,7 +3494,25 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                     && rects[0].right >= size.0 as i32
                     && rects[0].bottom >= size.1 as i32);
             let first = a.slice;
-            if !full_clear && format::shader_writable(view_format) && t.usage & 2 != 0 {
+            let type_off = match view_format {
+                format::mtl::R8_UINT | format::mtl::R16_UINT | format::mtl::R32_UINT | format::mtl::RG8_UINT
+                | format::mtl::RG16_UINT | format::mtl::RG32_UINT | format::mtl::RGBA8_UINT
+                | format::mtl::RGBA16_UINT | format::mtl::RGBA32_UINT | format::mtl::RGB10A2_UINT => 1,
+                format::mtl::R8_SINT | format::mtl::R16_SINT | format::mtl::R32_SINT | format::mtl::RG8_SINT
+                | format::mtl::RG16_SINT | format::mtl::RG32_SINT | format::mtl::RGBA8_SINT
+                | format::mtl::RGBA16_SINT | format::mtl::RGBA32_SINT => 2,
+                _ => 0,
+            };
+            // An integer clear a load action's colour cannot carry exactly
+            // (R32_UINT cleared to +inf, which D3D saturates to all
+            // ones) is written as integers instead.
+            let inexact = type_off != 0 && colour.iter().any(|c| !(c.abs() < 16_777_216.0));
+            if (!full_clear || inexact) && format::shader_writable(view_format) && t.usage & 2 != 0 {
+                let rects: &[super::Rect] = if full_clear {
+                    &[super::Rect { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 }]
+                } else {
+                    rects
+                };
                 r.end_pass();
                 r.flush_clears_for_handle(t.handle);
                 let kind = if slice_count > 1 && t.kind != crate::metal::texture::kind::THREE {
@@ -3506,15 +3528,6 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                         crate::metal::texture::kind::TWO_ARRAY => 4,
                         crate::metal::texture::kind::THREE => 7,
                         _ => 1,
-                    };
-                    let type_off = match view_format {
-                        format::mtl::R8_UINT | format::mtl::R16_UINT | format::mtl::R32_UINT | format::mtl::RG8_UINT
-                        | format::mtl::RG16_UINT | format::mtl::RG32_UINT | format::mtl::RGBA8_UINT
-                        | format::mtl::RGBA16_UINT | format::mtl::RGBA32_UINT | format::mtl::RGB10A2_UINT => 1,
-                        format::mtl::R8_SINT | format::mtl::R16_SINT | format::mtl::R32_SINT | format::mtl::RG8_SINT
-                        | format::mtl::RG16_SINT | format::mtl::RG32_SINT | format::mtl::RGBA8_SINT
-                        | format::mtl::RGBA16_SINT | format::mtl::RGBA32_SINT => 2,
-                        _ => 0,
                     };
                     let vals = match type_off {
                         1 => colour.map(|c| c as u32),
@@ -3767,6 +3780,7 @@ impl Recording {
             self.arg_fixes = arg_fixes;
             return true;
         }
+        self.prepare_render_indirect();
         // Indirect RECTANGLE_LIST draws (indexed or non-indexed) with a vertex input layout:
         // expand 3-corner rects into 6-vertex triangles on the GPU before the pass.
         if (kind == 0 || kind == 1)

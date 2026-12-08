@@ -137,11 +137,12 @@ fn make() -> Result<Metal, String> {
     let mut wargs = bridge::WatchOpArgs { op: 0, ..Default::default() };
     // SAFETY: `WatchOpArgs` op=0 initializes the Unix SIGSEGV/mprotect write-watch fast path.
     unsafe { bridge.call(Call::WatchOp, &mut wargs) };
-    if wargs.ok != 0 && wargs.ring_ptr != 0 && wargs.tail_ptr != 0 {
+    if wargs.ok != 0 && wargs.ring_ptr != 0 && wargs.tail_ptr != 0 && wargs.l1_ptr != 0 {
         let _ = UNIX_WATCH.set(UnixWatch {
             ring: wargs.ring_ptr as usize,
             tail: wargs.tail_ptr as usize,
             faults: wargs.faults_ptr as usize,
+            l1: wargs.l1_ptr as usize,
         });
         tracing::info!("MACBOX_UNIX_WATCH: Unix-side SIGSEGV + direct mprotect fast-path active");
     }
@@ -152,6 +153,7 @@ struct UnixWatch {
     ring: usize,
     tail: usize,
     faults: usize,
+    l1: usize,
 }
 
 static UNIX_WATCH: OnceLock<UnixWatch> = OnceLock::new();
@@ -162,6 +164,28 @@ static UNIX_WATCH: OnceLock<UnixWatch> = OnceLock::new();
 pub(crate) fn unix_watch_ptrs() -> Option<(*const AtomicU64, *const AtomicU64, *const AtomicU64)> {
     let w = UNIX_WATCH.get()?;
     Some((w.ring as *const AtomicU64, w.tail as *const AtomicU64, w.faults as *const AtomicU64))
+}
+
+/// Lock-free check of whether 64 KiB page `page` is currently armed (`PROT_READ`)
+/// in `macbox_metal.so`'s 2-level atomic guard bitmap. Returns `None` if inactive.
+#[inline]
+pub(crate) fn unix_watch_is_guarded(page: usize) -> Option<bool> {
+    let w = UNIX_WATCH.get()?;
+    let p = page as u64;
+    let l1_idx = (p >> 16) as usize;
+    if l1_idx >= (1 << 16) {
+        return Some(false);
+    }
+    // SAFETY: `w.l1` points to `watch_l1[65536]` of process-lifetime atomic L2 pointers.
+    let l2_ptr = unsafe { (*(w.l1 as *const std::sync::atomic::AtomicUsize).add(l1_idx)).load(Ordering::Acquire) };
+    if l2_ptr == 0 {
+        return Some(false);
+    }
+    let widx = ((p >> 6) & 1023) as usize;
+    let mask = 1u64 << (p & 63);
+    // SAFETY: `l2_ptr` points to 1024 process-lifetime `atomic_uint_fast64_t` words.
+    let word = unsafe { (*(l2_ptr as *const AtomicU64).add(widx)).load(Ordering::Acquire) };
+    Some((word & mask) != 0)
 }
 
 /// Applies direct POSIX `mprotect` (`ro = true` → `PROT_READ`, `false` → `PROT_READ|PROT_WRITE`)
@@ -511,6 +535,7 @@ struct Presenting {
     failures: u32,
     /// Since the last report: frames, CPU in our call, and the first frame's time.
     frames: u64,
+    fast_verify_frames: u64,
     cpu_ns: u64,
     since: Option<Instant>,
     size: (u64, u64),
@@ -579,26 +604,6 @@ impl Metal {
         }
     }
 
-    /// Re-presents a minimal frame with the updated `Compiling N` HUD count
-    /// while `pipeline::make` drains cold-start shader compilation on load.
-    pub(crate) fn pump_compile_hud(&self, waiting: u64) {
-        if !HAS_LAYER.load(Ordering::Acquire) {
-            return;
-        }
-        let Ok(_p) = self.presenting.try_lock() else {
-            return;
-        };
-        let mut args = PresentArgs {
-            frame: crate::frame::current(),
-            refit: waiting << 1,
-            texture: 0,
-            overlay: 0,
-            ..Default::default()
-        };
-        // SAFETY: the entry's struct.
-        unsafe { self.bridge.call(Call::Present, &mut args) };
-    }
-
     /// Shows title frame `frame`, whose shown plane is `size` (width,
     /// height) when known, in MacBox's window.
     pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, overlay: Handle, refit: bool) {
@@ -639,6 +644,7 @@ impl Metal {
         (p.sums, p.report_ns) = (sums, 0);
         let since = *p.since.get_or_insert(now);
         p.frames += 1;
+        p.fast_verify_frames += u64::from(texture::advance_verify_mode(now));
         p.cpu_ns += args.cpu_ns;
         if args.ok != 0 {
             p.size = (args.width, args.height);
@@ -650,6 +656,8 @@ impl Metal {
             FRAME_NS.store((seconds * 1e9 / frames) as u64, Ordering::Relaxed);
             let gpu_ms = GPU_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             let upload_ms = queue::take_upload_ns() as f64 / 1e6 / frames;
+            let (placed_sweeps, placed_sweep_ns) = crate::descriptor::metal::take_placed_sweeps();
+            let (zero_page_hits, clean_plan_skips) = texture::take_verify_hits();
             let (bytes, wraps, ..) = memory::counts();
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
@@ -667,6 +675,12 @@ impl Metal {
                 wraps,
                 stale_binds = texture::take_stale_binds(),
                 late_entries = crate::descriptor::metal::take_late_writes(),
+                placed_sweeps,
+                placed_sweep_ms = format_args!("{:.3}", placed_sweep_ns as f64 / 1e6 / frames),
+                verify_frames = p.frames,
+                fast_verify_frames = p.fast_verify_frames,
+                zero_page_hits,
+                clean_plan_skips,
                 outside_wraps = crate::unwrapped_views::take(),
                 pipelines = ?crate::pipeline::metal::made(),
                 refused = ?crate::pipeline::metal::refused(),
@@ -694,6 +708,7 @@ impl Metal {
                 );
             }
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
+            p.fast_verify_frames = 0;
             (p.sums, p.report_ns) = (frame_sums(), now.elapsed().as_nanos() as u64);
         }
     }
