@@ -296,6 +296,34 @@ pub(crate) fn lower_with(
     }
 }
 
+/// Per value, the block writing it (the last such block, a phi's counting),
+/// and the first instruction of that block writing it ([`Lower::def_site`]).
+fn def_sites(p: &Program) -> (Map<Value, usize>, Map<Value, usize>) {
+    let block: Map<Value, usize> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(b, block)| {
+            block
+                .insts
+                .iter()
+                .flat_map(move |i| i.writes.iter().map(move |w| (w.1, b)))
+                .chain(block.phis.iter().map(move |phi| (phi.value, b)))
+        })
+        .collect();
+    let mut index = Map::default();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for (i, inst) in blk.insts.iter().enumerate() {
+            for w in &inst.writes {
+                if block.get(&w.1) == Some(&b) {
+                    index.entry(w.1).or_insert(i);
+                }
+            }
+        }
+    }
+    (block, index)
+}
+
 const TWO_PI: f32 = std::f32::consts::TAU;
 /// `dx.types.ResourceProperties`' second dword for a four-component typed
 /// handle: component type in byte 0 (`F32` = 9, `I32` = 4), component count in
@@ -532,7 +560,10 @@ struct Lower<'a> {
     /// with another) would otherwise recurse until the stack overflows.
     balloting: Set<Value>,
     /// Block writing each value.
-    def_block: Map<Value, usize>,
+    def_block: &'a Map<Value, usize>,
+    /// Per value, the first instruction of its [`Lower::def_block`] that
+    /// writes it (none for a phi).
+    def_index: &'a Map<Value, usize>,
     /// IR block being lowered.
     cur_ir: usize,
     /// Whole-wave sections by block and start index.
@@ -960,7 +991,11 @@ impl<'a> Lower<'a> {
                                 if matches!(v.src.first(), Some(&Operand::Vector { reg, .. })
                                     if !i.read(Reg::V(reg)).is_some_and(|val| {
                                         computed_alike
-                                            .get_or_insert_with(|| halves::lane_uniform(x))
+                                            .get_or_insert_with(|| {
+                                                kept.alike
+                                                    .get_or_init(|| halves::lane_uniform(x))
+                                                    .clone()
+                                            })
                                             .contains(&val)
                                     }))
                         )
@@ -1018,7 +1053,13 @@ impl<'a> Lower<'a> {
                 // across 32-lane host waves (`uav_order`; trustno1),
                 // counted for the log, ordered with `halves_order`.
                 let order = uav_order::applies(x)
-                    .then(|| uav_order::analyze(p, x.st, x.native, x.res, &split_barriers))
+                    .then(|| {
+                        kept.uav_order
+                            .get_or_init(|| {
+                                uav_order::analyze(p, x.st, x.native, x.res, &split_barriers)
+                            })
+                            .clone()
+                    })
                     .flatten();
                 uav_order::note(order.as_ref());
                 // Ordered with group barriers that fence UAVs too (title memory
@@ -1032,6 +1073,7 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        let defs = kept.defs.get_or_init(|| def_sites(p));
         let mut no_barrier = Set::default();
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
@@ -1154,11 +1196,17 @@ impl<'a> Lower<'a> {
             halves_refused,
             relabelled: None,
             exchange: Default::default(),
-            step: if halves { in_step(p, x.st) } else { Vec::new() },
+            step: if halves {
+                kept.step.get_or_init(|| in_step(p, x.st)).clone()
+            } else {
+                Vec::new()
+            },
             half_words: None,
             level: 0,
             alike: if halves {
-                computed_alike.unwrap_or_else(|| halves::lane_uniform(x))
+                computed_alike.unwrap_or_else(|| {
+                    kept.alike.get_or_init(|| halves::lane_uniform(x)).clone()
+                })
             } else {
                 HashSet::new()
             },
@@ -1178,18 +1226,8 @@ impl<'a> Lower<'a> {
             ballots: Map::default(),
             half_ballots: Map::default(),
             balloting: Set::default(),
-            def_block: p
-                .blocks
-                .iter()
-                .enumerate()
-                .flat_map(|(b, block)| {
-                    block
-                        .insts
-                        .iter()
-                        .flat_map(move |i| i.writes.iter().map(move |w| (w.1, b)))
-                        .chain(block.phis.iter().map(move |phi| (phi.value, b)))
-                })
-                .collect(),
+            def_block: &defs.0,
+            def_index: &defs.1,
             cur_ir: 0,
             sections: HashMap::new(),
             section_out: Set::default(),
@@ -5269,19 +5307,19 @@ impl<'a> Lower<'a> {
         // read only as data takes it from a load of the same descriptor that
         // the program uses (the compiler loads a descriptor again rather than
         // keep it, and queries sizes in loops of their own).
-        let use_of = |site: Site| {
-            self.x
-                .res
-                .descriptors
-                .iter()
-                .filter(|d| d.role == Role::Resource)
-                .find_map(|d| {
-                    d.source.leaves().into_iter().find_map(|l| match *l {
-                        Source::Loaded { load, first } if load == site => Some((d.site, first)),
-                        _ => None,
-                    })
-                })
-        };
+        let (kept, res) = (self.kept, self.x.res);
+        let uses = kept.loaded_uses.get_or_init(|| {
+            let mut uses = Map::default();
+            for d in res.descriptors.iter().filter(|d| d.role == Role::Resource) {
+                for l in d.source.leaves() {
+                    if let Source::Loaded { load, first } = *l {
+                        uses.entry(load).or_insert((d.site, first));
+                    }
+                }
+            }
+            uses
+        });
+        let use_of = |site: Site| uses.get(&site).copied();
         // The VGPR a waterfall loop reads the first lane of.
         let lane_source = |v: Value| {
             let i = self.def_inst(v)?;
@@ -5375,7 +5413,11 @@ impl<'a> Lower<'a> {
                 .filter(|k| matches!(k.wrapping_sub(u32::from(first)), 1 | 2 | 4))
                 .filter_map(|k| inst.write(Reg::S(code + k as u8)))
                 .collect();
-            if mac::read_as_numbers(self.x.p, &sizes) {
+            let p = self.x.p;
+            let numbers = *(self.kept.numbers.borrow_mut())
+                .entry(sizes)
+                .or_insert_with_key(|sizes| mac::read_as_numbers(p, sizes));
+            if numbers {
                 mac::note_uav_size_query(false);
             }
         }
@@ -11310,15 +11352,27 @@ impl<'a> Lower<'a> {
     /// console compiler's flag after a join (`if (c) { x = load; f = .. }
     /// if (f) use(x)`, with `f` 0 on the other path), where the register
     /// that holds `x` holds a stale value, often a lane mask, on that path.
+    ///
+    /// The program alone decides it: kept across retries.
     fn dead_on_edge(&self, b: usize, n: usize, reg: Reg) -> bool {
+        if let Some(&dead) = self.kept.dead.borrow().get(&(b, n, reg)) {
+            return dead;
+        }
+        let dead = self.dead_on_edge_walk(b, n, reg);
+        self.kept.dead.borrow_mut().insert((b, n, reg), dead);
+        dead
+    }
+
+    /// [`Self::dead_on_edge`], worked out.
+    fn dead_on_edge_walk(&self, b: usize, n: usize, reg: Reg) -> bool {
         let p = self.x.p;
         let st = self.x.st;
         // Values computed from the stale one on some path followed.
-        let mut tainted = HashSet::new();
-        let mut work = vec![(b, n, HashMap::new(), BTreeSet::from([reg]))];
+        let mut tainted = Set::default();
+        let mut work = vec![(b, n, Map::default(), BTreeSet::from([reg]))];
         // Per block reached and registers holding tainted values on entry:
         // the phi values known there, over the paths so far.
-        let mut at: HashMap<(usize, BTreeSet<Reg>), HashMap<Value, u32>> = HashMap::new();
+        let mut at: Map<(usize, BTreeSet<Reg>), Map<Value, u32>> = Map::default();
         let mut visits = 0;
         while let Some((b, n, mut env, mut regs)) = work.pop() {
             let block = &p.blocks[b];
@@ -11340,15 +11394,14 @@ impl<'a> Lower<'a> {
             }
             let key = (b, regs.clone());
             if let Some(old) = at.get(&key) {
-                let agreed: HashMap<Value, u32> = old
+                if old.iter().all(|(v, k)| env.get(v) == Some(k)) {
+                    continue;
+                }
+                env = old
                     .iter()
                     .filter(|&(v, k)| env.get(v) == Some(k))
                     .map(|(&v, &k)| (v, k))
                     .collect();
-                if agreed.len() == old.len() {
-                    continue;
-                }
-                env = agreed;
             }
             at.insert(key, env.clone());
             visits += 1;
@@ -11409,7 +11462,7 @@ impl<'a> Lower<'a> {
                     taken,
                     not_taken,
                 } => {
-                    let (no, yes) = self.can_be(when, &env, &mut HashMap::new());
+                    let (no, yes) = self.can_be(when, &env, &mut Map::default());
                     !(no && yes && self.touches(when, &env, &tainted))
                         && (!yes || go(taken, env.clone(), regs.clone()))
                         && (!no || go(not_taken, env, regs))
@@ -11424,9 +11477,9 @@ impl<'a> Lower<'a> {
 
     /// Whether deciding `b`, given the values in `env`, may test an atom
     /// of a `tainted` value.
-    fn touches(&self, b: Bool, env: &HashMap<Value, u32>, tainted: &HashSet<Value>) -> bool {
+    fn touches(&self, b: Bool, env: &Map<Value, u32>, tainted: &Set<Value>) -> bool {
         let mut stack = vec![b];
-        let mut seen = HashSet::new();
+        let mut seen = Set::default();
         while let Some(b) = stack.pop() {
             let Some((atom, lo, hi)) = self.x.st.bools.node(b) else {
                 continue;
@@ -11458,8 +11511,8 @@ impl<'a> Lower<'a> {
     fn can_be(
         &self,
         b: Bool,
-        env: &HashMap<Value, u32>,
-        memo: &mut HashMap<Bool, (bool, bool)>,
+        env: &Map<Value, u32>,
+        memo: &mut Map<Bool, (bool, bool)>,
     ) -> (bool, bool) {
         if b == Bool::TRUE || b == Bool::FALSE {
             return (b == Bool::FALSE, b == Bool::TRUE);
@@ -11488,12 +11541,8 @@ impl<'a> Lower<'a> {
     /// The block, instruction index, and instruction writing `v`.
     fn def_site(&self, v: Value) -> Option<(usize, usize, &'a Inst)> {
         let b = *self.def_block.get(&v)?;
-        let (i, inst) = self.x.p.blocks[b]
-            .insts
-            .iter()
-            .enumerate()
-            .find(|(_, inst)| inst.writes.iter().any(|w| w.1 == v))?;
-        Some((b, i, inst))
+        let i = *self.def_index.get(&v)?;
+        Some((b, i, &self.x.p.blocks[b].insts[i]))
     }
 
     /// The instruction writing `v`.
@@ -11503,7 +11552,7 @@ impl<'a> Lower<'a> {
 
     /// The constant `v` holds, `env` giving phi values: unguarded moves of
     /// unmodified constants.
-    fn konst(&self, env: &HashMap<Value, u32>, v: Value) -> Option<u32> {
+    fn konst(&self, env: &Map<Value, u32>, v: Value) -> Option<u32> {
         if let Some(&k) = env.get(&v) {
             return Some(k);
         }
@@ -11532,7 +11581,7 @@ impl<'a> Lower<'a> {
         self.konst_operand(env, inst, op)
     }
 
-    fn konst_operand(&self, env: &HashMap<Value, u32>, inst: &Inst, op: &Operand) -> Option<u32> {
+    fn konst_operand(&self, env: &Map<Value, u32>, inst: &Inst, op: &Operand) -> Option<u32> {
         match *op {
             Operand::Const(c) => crate::resource::inline(c),
             Operand::Literal(x) => Some(x),
@@ -11546,7 +11595,7 @@ impl<'a> Lower<'a> {
 
     /// The lane's bit of the 32-bit integer compare writing `v` (a VALU
     /// result before EXEC masking, or SCC), when its operands are constants.
-    fn compared(&self, env: &HashMap<Value, u32>, v: Value) -> Option<bool> {
+    fn compared(&self, env: &Map<Value, u32>, v: Value) -> Option<bool> {
         let inst = self.def_inst(v)?;
         let name = inst.name();
         let rest = ["v_cmpx_", "v_cmp_", "s_cmp_"]
@@ -11580,6 +11629,21 @@ impl<'a> Lower<'a> {
             ("ge", "i32") => sa >= sb,
             _ => return None,
         })
+    }
+
+    /// [`Self::live_edges`], kept across retries: the program and the phis
+    /// read decide it, and a retry often reads the same phis.
+    fn live_edges_kept(&self) -> Set<(Value, usize)> {
+        let mut read: Vec<Value> = self.read_phis.iter().copied().collect();
+        read.sort_unstable();
+        if let Some((was, live)) = &*self.kept.live.borrow()
+            && *was == read
+        {
+            return live.clone();
+        }
+        let live = self.live_edges();
+        *self.kept.live.borrow_mut() = Some((read, live.clone()));
+        live
     }
 
     /// The incoming edges (phi, predecessor index) over which a value can
@@ -11820,7 +11884,7 @@ impl<'a> Lower<'a> {
 
     fn fill_phis(&mut self) -> Result<(), Stop> {
         let p = self.x.p;
-        let live = self.live_edges();
+        let live = self.live_edges_kept();
         for (v, b, i) in std::mem::take(&mut self.data_phis) {
             let phi = &p.blocks[b].phis[i];
             let bit = phi.reg == Reg::Scc;
