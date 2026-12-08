@@ -151,6 +151,10 @@ d MACBOX_INPUT_LATCH 1
 d MACBOX_INPUT_REFOCUS 1
 d MACBOX_KEYMAP pc
 d MACBOX_TEXTURE_BACK 1
+# Game saves and persistent storage: never under Caches (the Wine prefix
+# lives there), which macOS or the user may clear.
+d MACBOX_DATA_DIR "$HOME/Library/Application Support/macbox-gdk/data"
+mkdir -p "$MACBOX_DATA_DIR"
 
 # Convert POSIX /... path env vars to Wine Z:\... paths for gdk-run.exe.
 for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DIR MACBOX_BCPACK_TABLES MACBOX_CONFIG; do
