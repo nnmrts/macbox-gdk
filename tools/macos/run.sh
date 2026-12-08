@@ -19,6 +19,36 @@ TARGET=x86_64-pc-windows-gnullvm
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 
 d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
+if [ -f "$ROOT/.env" ]; then
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        _line="${_line%"$(printf '\r')"}"
+        case "$_line" in
+            ''|'#'*) continue ;;
+            export\ *) _line="${_line#export }" ;;
+        esac
+        case "$_line" in
+            *=*)
+                _k="${_line%%=*}"
+                _v="${_line#*=}"
+                _k="${_k#"${_k%%[![:space:]]*}"}"
+                _k="${_k%"${_k##*[![:space:]]}"}"
+                case "$_v" in
+                    \"*\") _v="${_v#\"}"; _v="${_v%\"}" ;;
+                    \'*\') _v="${_v#\'}"; _v="${_v%\'}" ;;
+                esac
+                case "$_k" in
+                    ''|[0-9]*|*[!A-Za-z0-9_]*) continue ;;
+                esac
+                d "$_k" "$_v"
+                ;;
+        esac
+    done < "$ROOT/.env"
+    unset _line _k _v
+fi
+if [ $# -eq 0 ] && [ -n "${MACBOX_EXE:-}" ]; then
+    set -- run --execute "$MACBOX_EXE"
+    [ -n "${MACBOX_CONSOLE:-}" ] && set -- "$@" --console "$MACBOX_CONSOLE"
+fi
 winpath() {
     case "$1" in
         /*) printf 'Z:%s' "$1" | tr '/' '\\' ;;
