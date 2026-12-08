@@ -89,6 +89,7 @@ game_shot() {
 		sleep 0.05
 		k=$((k + 1))
 	done
+	[ -n "$n" ] && [ "$n" != "$b" ] || die "no new in-game screenshot in $f after 5 s"
 	sleep 0.2
 	echo "$f/$n"
 }
