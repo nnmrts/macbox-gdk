@@ -82,12 +82,15 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_MOUSE_PAD=0\|1` | Native AppKit mouse-to-gamepad look (`Click window` to capture & hide cursor, `LMB` = RT, `RMB` = LT, `Scroll` = LB/RB, `Esc` / `F8` releases; default `1`) |
 | `MACBOX_MOUSE_SENS=<float>` | Mouse-to-right-stick sensitivity per delta unit (default `0.025`, range `0.001`–`1.0`) |
 | `MACBOX_KEYS=<spec>` | Timed key presses (`<sec>:<Key>[:<hold_sec>],...`, e.g. `16:Enter:0.4`) |
+| `MACBOX_KEYS_FILE=<path>` | Live GameInput state from a local file, polled every 16 ms. Write the held keys separated by spaces or commas, e.g. `W L` to move and turn. Empty or remove the file to release all inputs. Uses the keyboard-to-gamepad mappings below and works without window focus. |
 | `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |
 | `MACBOX_DIAGNOSTICS=1` | Build `tools/macos/run.sh` with the `diagnostics` Cargo feature |
+| `MACBOX_CAPTURE=<dir>` | Save half-size PNGs of presented frames in a diagnostics build. Use a directory outside the repo. On Metal, create an empty `go` file in the directory to request another screenshot while the game runs. |
+| `MACBOX_AB_FILE=<path>` | Select a supported renderer A/B setting while the game runs. For example, launch with `MACBOX_AB=METAL_WAVE_PLAN=0:10` and write `A` for the default or `B` to disable the planner. The file replaces the automatic timer. New command lists use the selected setting. |
 
 ## Controllers & Keyboard/Mouse
 
-Wine is built with SDL2 (`tools/macos/build-deps.sh`). Wireless Xbox controllers work out of the box. For DualShock 4 / DualSense controllers, if HID input conflicts with SDL2, disable hidraw in the Wine prefix registry (`HKLM\System\CurrentControlSet\Services\WineBus` → `DisableHidraw = 1`).
+Wine is built with SDL2 (`tools/macos/build-deps.sh`). Xbox controllers work out of the box via XInput, and PlayStation 5 DualSense / DualSense Edge controllers work out of the box over USB and Bluetooth via direct HID input (`Cross` = A, `Circle` = B, `Square` = X, `Triangle` = Y, `L1`/`R1` = LB/RB, `L2`/`R2` = LT/RT, `L3`/`R3` = LS/RS, `Options` = Menu, `Create` or Touchpad click = View). `tools/macos/run.sh` turns rumble off (`MACBOX_PAD_RUMBLE=0`); set `MACBOX_PAD_RUMBLE=1` to keep it. For DualShock 4 controllers, if HID input conflicts with SDL2, disable hidraw in the Wine prefix registry (`HKLM\System\CurrentControlSet\Services\WineBus` → `DisableHidraw = 1`).
 
 When no physical controller is connected, keyboard + mouse drive a virtual Xbox gamepad:
 - **Left stick:** `W` / `A` / `S` / `D`

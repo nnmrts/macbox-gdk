@@ -1,5 +1,6 @@
 //! `gameinput.dll`: input devices from the host. Gamepads come from XInput
-//! (host slots 0-3); while none is connected, the keyboard drives one
+//! (host slots 0-3) and direct HID PlayStation 5 DualSense / DualSense Edge
+//! controllers; while none is connected, the keyboard drives one
 //! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
 //! and runs device callbacks on connect and disconnect.
@@ -12,7 +13,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -22,13 +23,23 @@ use super::xasync::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+// Direct HID input for PlayStation 5 DualSense / DualSense Edge controllers.
+#[cfg(any(windows, test))]
+#[path = "gameinput_dualsense.rs"]
+mod dualsense;
+
+/// Whether a DualSense or DualSense Edge is connected now.
+#[cfg(windows)]
+pub fn playstation_pad_present() -> bool {
+    dualsense::playstation_pad_present()
+}
 // macOS port: input switches of our own (`MACBOX_INPUT_*`), off by default.
 #[path = "gameinput_mac.rs"]
 mod mac;
 /// A `MACBOX_KEYS` key: a letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`,
 /// `Up`, `Down`, `Left`, `Right` (the stand-in pad's table maps them to
 /// buttons).
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn virtual_key(name: &str) -> Option<u8> {
     Some(match name.trim() {
         "Enter" => 0x0D,
@@ -43,6 +54,10 @@ fn virtual_key(name: &str) -> Option<u8> {
         _ => return None,
     })
 }
+
+#[cfg(any(windows, test))]
+#[path = "gameinput_live.rs"]
+mod live;
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -72,6 +87,10 @@ const LEFT_SHOULDER: u32 = 0x400;
 const RIGHT_SHOULDER: u32 = 0x800;
 const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
+
+const SONY_VENDOR_ID: u16 = 0x054c;
+const DUALSENSE_PRODUCT_ID: u16 = 0x0ce6;
+const DUALSENSE_EDGE_PRODUCT_ID: u16 = 0x0df2;
 
 /// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
 const PADS: usize = 4;
@@ -200,10 +219,11 @@ const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
+    /// Product ID for a directly recognized Sony controller in this slot.
+    fn sony_product(&self, _slot: usize) -> u16 { 0 }
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
-    /// Scripted diagnostic keys (`MACBOX_KEYS`), independent of focus.
-    #[cfg(any(test, feature = "diagnostics"))]
+    /// External diagnostic input to merge into a connected controller.
     fn scripted_keys(&mut self) -> Vec<KeyState> {
         Vec::new()
     }
@@ -327,9 +347,20 @@ fn merge_pad(base: PadState, extra: PadState) -> PadState {
     }
 }
 
+/// Neutralizes gamepad inputs while the title window is unfocused, keeping a
+/// connected controller logically attached so focus switches do not fire
+/// disconnect events.
+#[cfg(any(windows, test))]
+fn gate_pad_for_focus(pad: Option<PadState>, focused: bool) -> Option<PadState> {
+    if focused {
+        pad
+    } else {
+        pad.map(|_| PadState::default())
+    }
+}
+
 /// Applies `scripted` keys to the first connected host pad, so `MACBOX_KEYS`
 /// works even when an XInput or virtual controller disables `FALLBACK`.
-#[cfg(any(test, feature = "diagnostics"))]
 fn merge_scripted(pads: &mut [Option<PadState>; PADS], scripted: &[KeyState]) {
     if scripted.is_empty() {
         return;
@@ -358,12 +389,36 @@ pub struct Device {
     hub: *const Hub,
     index: usize,
     info: DeviceInfo,
+    sony_product: AtomicU16,
+    dualsense_info: [DeviceInfo; 2],
 }
+
+/// GameInput v0 button labels in positional gamepad order.
+#[repr(C)]
+struct GamepadLabels {
+    menu: i32,
+    view: i32,
+    face: [i32; 4],
+    dpad: [i32; 4],
+    shoulders: [i32; 2],
+    sticks: [i32; 2],
+}
+
+// Public GameInputLabel values: Options, Share, the four shape icons, the
+// four D-pad icons, L1/R1, and L3/R3 respectively.
+static DUALSENSE_LABELS: GamepadLabels = GamepadLabels {
+    menu: 103,
+    view: 104,
+    face: [78, 79, 80, 81],
+    dpad: [83, 84, 85, 86],
+    shoulders: [112, 118],
+    sticks: [114, 120],
+};
 
 /// What a device says about itself. The title reads `id` (+0x20); the rest
 /// follows the public layout and is zero where we have nothing to say.
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 #[allow(dead_code)] // read by title code
 struct DeviceInfo {
     size: u32,
@@ -381,10 +436,13 @@ struct DeviceInfo {
     supported_input: u32,
     rumble_motors: u32,
     /// Counts and optional detail pointers.
-    rest: [u64; 26],
+    detail_prefix: [u64; 18],
+    gamepad_info: Option<&'static GamepadLabels>,
+    detail_suffix: [u64; 7],
 }
 
 const _: () = assert!(std::mem::offset_of!(DeviceInfo, id) == 0x20);
+const _: () = assert!(std::mem::offset_of!(DeviceInfo, gamepad_info) == 0x100);
 
 fn kind(index: usize) -> u32 {
     if index == KEYBOARD {
@@ -418,6 +476,23 @@ impl Device {
             hub: std::ptr::null(),
             index,
             info,
+            sony_product: AtomicU16::new(0),
+            dualsense_info: [DUALSENSE_PRODUCT_ID, DUALSENSE_EDGE_PRODUCT_ID].map(|product| DeviceInfo {
+                vendor: SONY_VENDOR_ID,
+                product,
+                usage: [1, 5], // Generic Desktop / Game Pad.
+                family: 3, // GameInputFamilyHid.
+                gamepad_info: Some(&DUALSENSE_LABELS),
+                ..info
+            }),
+        }
+    }
+
+    fn reported_info(&self) -> &DeviceInfo {
+        match self.sony_product.load(Ordering::Acquire) {
+            DUALSENSE_PRODUCT_ID => &self.dualsense_info[0],
+            DUALSENSE_EDGE_PRODUCT_ID => &self.dualsense_info[1],
+            _ => &self.info,
         }
     }
 
@@ -623,12 +698,13 @@ impl Hub {
         let (pads, keys, mouse, scripted) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            for (slot, pad) in pads.iter().enumerate() {
+                let product = if pad.is_some() { source.sony_product(slot) } else { 0 };
+                self.devices[slot].sony_product.store(product, Ordering::Release);
+            }
             let keys = source.keys();
             let mouse = source.mouse_pad();
-            #[cfg(any(test, feature = "diagnostics"))]
             let scripted = source.scripted_keys();
-            #[cfg(not(any(test, feature = "diagnostics")))]
-            let scripted: [KeyState; 0] = [];
             (pads, keys, mouse, scripted)
         };
         let events = self
@@ -691,7 +767,7 @@ impl State {
                 self.seen_input[slot] = false;
                 return None;
             };
-            if pad != PadState::default() {
+            if pad != PadState::default() || devices[slot].sony_product.load(Ordering::Acquire) != 0 {
                 self.seen_input[slot] = true;
             }
             self.seen_input[slot].then_some(pad)
@@ -700,10 +776,7 @@ impl State {
         if one_pad {
             return self.poll_one_pad(devices, pads, keys, mouse, scripted, now, events);
         }
-        #[cfg(any(test, feature = "diagnostics"))]
         merge_scripted(&mut pads, scripted);
-        #[cfg(not(any(test, feature = "diagnostics")))]
-        let _ = (&mut pads, scripted);
         let any_pad = pads.iter().any(Option::is_some);
         for (slot, pad) in pads.into_iter().enumerate() {
             let pad = self.mac.latch(slot, pad, now);
@@ -724,7 +797,6 @@ impl State {
             }
             self.last_steer_us = now;
             let base = merge_pad(kb, mouse);
-            #[cfg(any(test, feature = "diagnostics"))]
             if !scripted.is_empty() {
                 return merge_pad(base, fallback(scripted));
             }
@@ -760,14 +832,11 @@ impl State {
             self.update(devices, slot, None, now, &mut events);
         }
         let base = merge_pad(fallback(&keys), mouse);
-        #[cfg(any(test, feature = "diagnostics"))]
         let base = if scripted.is_empty() {
             base
         } else {
             merge_pad(base, fallback(scripted))
         };
-        #[cfg(not(any(test, feature = "diagnostics")))]
-        let _ = scripted;
         let pad = self
             .mac
             .latch(FALLBACK, Some(mac::one_pad(base, &pads)), now);
@@ -1232,7 +1301,7 @@ static INPUT: Table<22> = Table([
 
 extern "system" fn device_info(this: *const Device) -> *const DeviceInfo {
     // SAFETY: one of our devices.
-    unsafe { &(*this).info }
+    unsafe { (*this).reported_info() }
 }
 extern "system" fn device_status(this: *const Device) -> u32 {
     // SAFETY: one of our devices.
@@ -1686,6 +1755,10 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        /// Host slots currently occupied by XInput pads.
+        xinput_active: [bool; PADS],
+        /// Direct HID PS5 DualSense / DualSense Edge controllers.
+        dualsense: super::dualsense::DualSensePool,
         /// macOS port: `MACBOX_INPUT_REFOCUS`.
         refocus: super::mac::Refocus,
         /// macOS port: `MACBOX_INPUT_WATCH`.
@@ -1698,6 +1771,42 @@ mod host {
         /// `GameController.framework` controllers.
         native_packet: [u32; PADS],
         native_last: [Option<PadState>; PADS],
+        live_keys: super::live::LiveKeys,
+        /// Last focus state observed across gamepad polls (stops rumble on blur).
+        pad_was_focused: bool,
+    }
+
+    impl Host {
+        fn stop_rumble(&mut self) {
+            if super::mac::rumble_dropped() {
+                return;
+            }
+            for slot in 0..PADS {
+                if self.dualsense.rumble(slot, 0, 0) {
+                    continue;
+                }
+                if self.xinput_active[slot] && self.rearm.rumble(slot, 0, 0, now()) {
+                    let speeds = XINPUT_VIBRATION::default();
+                    // SAFETY: a valid zeroed vibration struct; an empty slot just fails.
+                    unsafe { XInputSetState(slot as u32, &speeds) };
+                }
+            }
+        }
+    }
+
+    fn background_pad_input() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("MACBOX_BACKGROUND_INPUT")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                == Some("1")
+        })
+    }
+
+    fn pad_focused() -> bool {
+        focused() || background_pad_input()
     }
 
     fn key_state(vk: u8) -> KeyState {
@@ -1712,14 +1821,25 @@ mod host {
     }
 
     impl Source for Host {
+        fn sony_product(&self, slot: usize) -> u16 {
+            if self.xinput_active[slot] { 0 } else { self.dualsense.product(slot) }
+        }
+
         fn pad(&mut self, slot: usize) -> Option<PadState> {
-            // macOS port: `MACBOX_HOST_PADS=0` leaves every XInput slot empty, so
+            let focused = pad_focused();
+            if slot == 0 {
+                if self.pad_was_focused && !focused {
+                    self.stop_rumble();
+                }
+                self.pad_was_focused = focused;
+            }
+            // macOS port: `MACBOX_HOST_PADS=0` leaves every host slot empty, so
             // only the keyboard's stand-in pad exists (bench runs: a controller
             // waking over Bluetooth took over from the scripted keys and paused
             // the title, queue89).
             static HOST_PADS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if !*HOST_PADS.get_or_init(|| std::env::var("MACBOX_HOST_PADS").as_deref() != Ok("0")) {
-                return self.rearm.pad(slot, Some(None), now());
+                return super::gate_pad_for_focus(self.rearm.pad(slot, Some(None), now()), focused);
             }
             // Native macOS GameController.framework (DualShock 4, DualSense,
             // Xbox over Bluetooth or USB) via the Metal bridge.
@@ -1740,37 +1860,66 @@ mod host {
                 }
                 let packet = self.native_packet[slot];
                 self.empty_until[slot] = None;
+                self.xinput_active[slot] = false;
                 self.watch.pad(slot, Some((pad, packet)), now());
-                return self.rearm.pad(slot, Some(Some((pad, packet))), now());
+                return super::gate_pad_for_focus(self.rearm.pad(slot, Some(Some((pad, packet))), now()), focused);
             }
             self.native_last[slot] = None;
-            if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
+            if self.dualsense.has_slot(slot) {
+                self.xinput_active[slot] = false;
+                let reading = self.dualsense.pad(slot);
+                self.watch.pad(slot, reading, now());
+                if slot == PADS - 1 {
+                    self.dualsense.rescan_if_due(&self.xinput_active);
+                }
+                return super::gate_pad_for_focus(reading.map(|(pad, _)| pad), focused);
+            }
+            let xinput = if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
+                self.xinput_active[slot] = false;
+                Some(None)
+            } else if !self.rearm.may_ask(now()) {
+                // macOS port: XInput is not asked while `MACBOX_PAD_REARM`
+                // re-arms its reads; the slot reports what the watchdog says.
+                None
+            } else {
+                let mut state = XINPUT_STATE::default();
+                // SAFETY: room for the state.
+                if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
+                    self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
+                    self.xinput_active[slot] = false;
+                    Some(None)
+                } else {
+                    self.empty_until[slot] = None;
+                    self.xinput_active[slot] = true;
+                    let pad = convert(&state.Gamepad);
+                    let packet = state.dwPacketNumber;
+                    self.watch.pad(slot, Some((pad, packet)), now());
+                    Some(Some((pad, packet)))
+                }
+            };
+            if slot == PADS - 1 {
+                self.dualsense.rescan_if_due(&self.xinput_active);
+                if matches!(xinput, Some(None)) && self.dualsense.has_slot(slot) {
+                    let reading = self.dualsense.pad(slot);
+                    self.watch.pad(slot, reading, now());
+                    return super::gate_pad_for_focus(reading.map(|(pad, _)| pad), focused);
+                }
+            }
+            if matches!(xinput, Some(None)) {
                 self.watch.pad(slot, None, now());
-                return self.rearm.pad(slot, Some(None), now());
             }
-            // macOS port: XInput is not asked while `MACBOX_PAD_REARM`
-            // re-arms its reads; the slot reports what the watchdog says.
-            if !self.rearm.may_ask(now()) {
-                return self.rearm.pad(slot, None, now());
-            }
-            let mut state = XINPUT_STATE::default();
-            // SAFETY: room for the state.
-            if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
-                self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
-                self.watch.pad(slot, None, now());
-                return self.rearm.pad(slot, Some(None), now());
-            }
-            self.empty_until[slot] = None;
-            let pad = convert(&state.Gamepad);
-            let packet = state.dwPacketNumber;
-            self.watch.pad(slot, Some((pad, packet)), now());
-            self.rearm.pad(slot, Some(Some((pad, packet))), now())
+            super::gate_pad_for_focus(self.rearm.pad(slot, xinput, now()), focused)
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
             // macOS port: scripted keys also in the normal build, so a test
             // run needs nobody at the keyboard (empty unless MACBOX_KEYS is set).
             let mut down = scripted();
+            for &vk in self.live_keys.poll(Instant::now()) {
+                if !down.contains(&vk) {
+                    down.push(vk);
+                }
+            }
             let focused = focused();
             let mut held = Vec::new();
             if focused {
@@ -1788,16 +1937,12 @@ mod host {
             down.into_iter().map(key_state).collect()
         }
 
-        #[cfg(any(test, feature = "diagnostics"))]
         fn scripted_keys(&mut self) -> Vec<KeyState> {
-            #[cfg(feature = "diagnostics")]
-            {
-                scripted().into_iter().map(key_state).collect()
+            let mut keys = self.live_keys.current().to_vec();
+            if cfg!(feature = "diagnostics") {
+                keys.extend(scripted().into_iter().filter(|vk| !self.live_keys.current().contains(vk)));
             }
-            #[cfg(not(feature = "diagnostics"))]
-            {
-                Vec::new()
-            }
+            keys.into_iter().map(key_state).collect()
         }
 
         fn mouse_pad(&mut self) -> PadState {
@@ -1808,7 +1953,16 @@ mod host {
             self.watch.rumble(slot, low, high, now());
             // macOS port: `MACBOX_PAD_RUMBLE=0` drops it; not while
             // `MACBOX_PAD_REARM` re-arms XInput.
-            if super::mac::rumble_dropped() || !self.rearm.rumble(slot, low, high, now()) {
+            if super::mac::rumble_dropped() {
+                return;
+            }
+            if !pad_focused() && (low != 0 || high != 0) {
+                return;
+            }
+            if self.dualsense.rumble(slot, low, high) {
+                return;
+            }
+            if !self.rearm.rumble(slot, low, high, now()) {
                 return;
             }
             let speeds = XINPUT_VIBRATION {
@@ -1911,6 +2065,7 @@ mod tests {
     #[derive(Default)]
     struct FakeHost {
         pads: [Option<PadState>; PADS],
+        sony_products: [u16; PADS],
         keys: Vec<KeyState>,
         scripted: Vec<KeyState>,
         rumble: Vec<(usize, u16, u16)>,
@@ -1921,6 +2076,9 @@ mod tests {
     impl Source for Fake {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
             self.0.lock().unwrap().pads[slot]
+        }
+        fn sony_product(&self, slot: usize) -> u16 {
+            self.0.lock().unwrap().sony_products[slot]
         }
         fn keys(&mut self) -> Vec<KeyState> {
             self.0.lock().unwrap().keys.clone()
@@ -1935,6 +2093,31 @@ mod tests {
 
     fn fake() -> (&'static Hub, Arc<Mutex<FakeHost>>) {
         fake_with(false)
+    }
+
+    #[test]
+    fn gameinput_reports_dualsense_identity_and_positional_labels() {
+        let (hub, host) = fake();
+        let index = PADS - 1;
+        let device = &hub.devices[index];
+        assert!(device.reported_info().gamepad_info.is_none());
+
+        for product in [DUALSENSE_PRODUCT_ID, DUALSENSE_EDGE_PRODUCT_ID] {
+            {
+                let mut host = host.lock().unwrap();
+                host.pads[index] = Some(PadState::default());
+                host.sony_products[index] = product;
+            }
+            hub.poll();
+            let info = device.reported_info();
+            assert_eq!(device_status(device), STATUS_CONNECTED);
+            assert_eq!((info.vendor, info.product), (SONY_VENDOR_ID, product));
+            assert_eq!(info.gamepad_info.unwrap().face, [78, 79, 80, 81]);
+        }
+
+        host.lock().unwrap().pads[index] = None;
+        hub.poll();
+        assert!(device.reported_info().gamepad_info.is_none());
     }
 
     fn fake_with(one_pad: bool) -> (&'static Hub, Arc<Mutex<FakeHost>>) {
@@ -2630,5 +2813,76 @@ mod tests {
         assert_eq!(s2, 1.0, "reaches full lock");
         let s3 = ramp_steer(1.0, 0.0, 0.03);
         assert!(s3 < 0.6 && s3 > 0.3, "fast recenter: {s3}");
+    }
+
+    #[test]
+    fn gate_pad_for_focus_neutralizes_inputs_without_disconnecting() {
+        let active = PadState {
+            buttons: A | LEFT_SHOULDER,
+            left_trigger: 0.75,
+            left_x: -0.5,
+            ..Default::default()
+        };
+        assert_eq!(gate_pad_for_focus(Some(active), true), Some(active));
+        assert_eq!(gate_pad_for_focus(Some(active), false), Some(PadState::default()));
+        assert_eq!(gate_pad_for_focus(None, false), None);
+        assert_eq!(gate_pad_for_focus(None, true), None);
+    }
+
+    #[test]
+    fn unfocused_gamepad_releases_inputs_without_firing_disconnect() {
+        #[derive(Default)]
+        struct FocusHost {
+            focused: bool,
+            raw_pad: Option<PadState>,
+        }
+        struct FocusSource(Arc<Mutex<FocusHost>>);
+        impl Source for FocusSource {
+            fn pad(&mut self, slot: usize) -> Option<PadState> {
+                if slot != 0 {
+                    return None;
+                }
+                let h = self.0.lock().unwrap();
+                gate_pad_for_focus(h.raw_pad, h.focused)
+            }
+            fn keys(&mut self) -> Vec<KeyState> {
+                Vec::new()
+            }
+            fn rumble(&mut self, _slot: usize, _low: u16, _high: u16) {}
+        }
+
+        let host = Arc::new(Mutex::new(FocusHost {
+            focused: true,
+            raw_pad: Some(PadState {
+                buttons: B,
+                right_trigger: 0.8,
+                ..Default::default()
+            }),
+        }));
+        let hub = Hub::new(Box::new(FocusSource(Arc::clone(&host))), false);
+        let log = Log::default();
+        let _token = register(hub, GAMEPAD_KIND, ASYNC_ENUMERATION, &log);
+        hub.poll();
+        assert_eq!(log.lock().unwrap().as_slice(), [(0, STATUS_CONNECTED, 0)]);
+        let down = current(hub, GAMEPAD_KIND, 0).unwrap();
+        assert_eq!(pad(down).buttons, B);
+        assert!((pad(down).right_trigger - 0.8).abs() < 1e-6);
+        release(down);
+
+        // Losing focus zeroes all inputs without emitting a disconnect event.
+        host.lock().unwrap().focused = false;
+        hub.poll();
+        assert_eq!(log.lock().unwrap().len(), 1);
+        let blurred = current(hub, GAMEPAD_KIND, 0).unwrap();
+        assert_eq!(pad(blurred), PadState::default());
+        release(blurred);
+
+        // Regaining focus restores live gamepad state immediately.
+        host.lock().unwrap().focused = true;
+        hub.poll();
+        assert_eq!(log.lock().unwrap().len(), 1);
+        let refocused = current(hub, GAMEPAD_KIND, 0).unwrap();
+        assert_eq!(pad(refocused).buttons, B);
+        release(refocused);
     }
 }
