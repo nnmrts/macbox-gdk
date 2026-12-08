@@ -1,0 +1,156 @@
+#!/bin/sh
+# Shared by the game scripts in this folder (sourced, not run). Run them
+# through `cargo xtask game <command> [args]`, or directly.
+#
+# A run keeps its files in $GAME_OUT/runs/<time>: the renderer log, the
+# live keys file, and the frames folder the in-game capture and the trainer
+# command channel use. $GAME_OUT/current names the latest run.
+
+ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
+GAME=$ROOT/tools/macos/game
+# Outside the source tree: the runtime refuses game-derived data inside it.
+GAME_OUT=${GAME_OUT:-$HOME/Library/Caches/macbox-gdk/game}
+mkdir -p "$GAME_OUT/runs" "$GAME_OUT/bin"
+export WINEPREFIX=${WINEPREFIX:-$HOME/Library/Caches/macbox-gdk/wineprefix}
+export WINEDEBUG=${WINEDEBUG:--all}
+WINESERVER=$ROOT/target/wine-cx/bin/wineserver
+
+# The window's title bar: the picture starts this far below the window's top.
+TITLE_BAR=28
+
+die() { echo "FAIL: $*" >&2; exit 1; }
+
+# The latest run's folder.
+run_dir() {
+	[ -f "$GAME_OUT/current" ] || die "no run yet (cargo xtask game launch)"
+	cat "$GAME_OUT/current"
+}
+
+game_running() { pgrep -f 'gdk-run[.]exe' >/dev/null; }
+
+# Ends the game and Wine's server.
+stop_game() {
+	"$WINESERVER" -k 2>/dev/null
+	sleep 1
+	pkill -9 -f 'gdk-run[.]exe' 2>/dev/null
+	return 0
+}
+
+# The game window's rect on screen: x y width height (nothing if none).
+window_rect() {
+	bin=$GAME_OUT/bin/winpos
+	if [ ! -x "$bin" ] || [ "$GAME/winpos.swift" -nt "$bin" ]; then
+		swiftc -O -o "$bin" "$GAME/winpos.swift" 2>/dev/null || die "could not build winpos"
+	fi
+	"$bin" | awk -F'|' 'NR == 1 { print $3 }'
+}
+
+# The picture's rect (the window without its title bar), as screencapture -R takes it.
+picture_rect() {
+	set -- $(window_rect)
+	[ -n "$1" ] || return 1
+	echo "$1,$(($2 + TITLE_BAR)),$3,$(($4 - TITLE_BAR))"
+}
+
+# press KEY [SECONDS]: holds a key in the running game (live keys file).
+press() {
+	d=$(run_dir)
+	echo "$1" > "$d/keys"
+	sleep "${2:-0.4}"
+	: > "$d/keys"
+}
+
+# cmd 'LINES' PATTERN [TENTHS]: sends trainer commands (printf format) and
+# waits up to TENTHS tenths of a second (60) for a reply line matching
+# PATTERN. The replies are in $(run_dir)/frames/cmd.out.
+cmd() {
+	f=$(run_dir)/frames
+	: > "$f/cmd.out"
+	printf "$1" > "$f/cmd"
+	k=0
+	while [ $k -lt "${3:-60}" ] && ! grep -q "$2" "$f/cmd.out"; do
+		sleep 0.1
+		k=$((k + 1))
+	done
+}
+
+cmd_out() { cat "$(run_dir)/frames/cmd.out"; }
+
+# A new in-game screenshot: prints the file name once a frame newer than the
+# last one exists in the frames folder.
+game_shot() {
+	f=$(run_dir)/frames
+	b=$(ls -t "$f" | grep '^frame-[0-9]*.png' | head -1)
+	touch "$f/go"
+	k=0
+	while [ $k -lt 100 ]; do
+		n=$(ls -t "$f" | grep '^frame-[0-9]*.png' | head -1)
+		[ -n "$n" ] && [ "$n" != "$b" ] && break
+		sleep 0.05
+		k=$((k + 1))
+	done
+	sleep 0.2
+	echo "$f/$n"
+}
+
+# Python for the image checks: PIL only, isolated mode.
+py() { python3 -I -W ignore "$@"; }
+
+# Waits (up to 600 s) until compile-on-load has nothing left: its last
+# drain logged remaining=0, or none was logged for 20 s. Draws whose
+# pipeline is still compiling are dropped, which would look like flicker.
+wait_compiled() {
+	log=$(run_dir)/renderer.log
+	k=0
+	while [ $k -lt 600 ]; do
+		last=$(sed 's/\x1b\[[0-9;]*m//g' "$log" | grep 'compile-on-load' | tail -1)
+		case "$last" in
+			*'remaining=0'*) return 0 ;;
+			'') [ $k -ge 20 ] && return 0 ;;
+		esac
+		t=$(echo "$last" | cut -c1-19)
+		[ -n "$t" ] && [ $(($(date -u +%s) - $(date -j -u -f '%Y-%m-%dT%H:%M:%S' "$t" +%s))) -ge 20 ] && return 0
+		sleep 1
+		k=$((k + 1))
+	done
+	echo "compile-on-load still busy after 600 s" >&2
+}
+
+# The rendered camera (GET_FINAL_RENDERED_CAM_COORD, _ROT order 2):
+# "x y z pitch roll yaw", angles in radians, yaw counter-clockwise from +y.
+final_cam() {
+	cmd 'ncall 0x13D4BE90ACAD1FDA\nncall 0x7A22D9359FD97A42 2\n' '^ret 0x[0-9a-f]* 0x[0-9a-f]* 0x0 0x0$' 30
+	sleep 0.3
+	grep -q '^error' "$(run_dir)/frames/cmd.out" && die "final_cam: $(grep '^error' "$(run_dir)/frames/cmd.out")"
+	grep '^ret' "$(run_dir)/frames/cmd.out" | py -c '
+import sys, struct
+f = lambda u: struct.unpack("<f", struct.pack("<I", u & 0xffffffff))[0]
+v = []
+for l in sys.stdin:
+    c = [int(x, 16) for x in l.split()[1:]]
+    v += [f(c[0]), f(c[0] >> 32), f(c[1])]
+print(" ".join("%.3f" % x for x in v[:6]))'
+}
+
+# set_cam X Y Z PITCH ROLL YAW FOV: a scripted camera there, rendered
+# (CREATE_CAMERA_WITH_PARAMS "DEFAULT_SCRIPTED_CAMERA", RENDER_SCRIPT_CAMS),
+# angles in radians; fails unless the rendered camera is then there.
+set_cam() {
+	cells=$(py -c '
+import sys, struct
+b = lambda x: struct.unpack("<I", struct.pack("<f", float(x)))[0]
+x, y, z, p, r, w, fov = sys.argv[1:8]
+print("0x%x 0x%x 0x%x 0x%x 0x%x" % (b(x) | b(y) << 32, b(z), b(p) | b(r) << 32, b(w), b(fov)))' "$@")
+	cmd "ncall 0xD81D29F467466460 0x19286a9 $cells 1 2\n" '^ret\|^error'
+	h=$(awk '/^ret/ {print $2}' "$(run_dir)/frames/cmd.out")
+	[ -n "$h" ] && [ "$h" != 0x0 ] || die "set_cam: no camera: $(tail -1 "$(run_dir)/frames/cmd.out")"
+	cmd 'ncall 0x1B6BD1B0CCD7EE98 1 0 0 1 0 0\n' '^ret\|^error'
+	grep -q '^error' "$(run_dir)/frames/cmd.out" && die "set_cam: $(grep '^error' "$(run_dir)/frames/cmd.out")"
+	sleep 0.5
+	got=$(final_cam)
+	py -c '
+import sys
+want = [float(v) for v in sys.argv[1:7]]; got = [float(v) for v in sys.argv[-1].split()]
+sys.exit(0 if all(abs(a - b) < 0.02 for a, b in zip(want, got)) else 1)' "$@" "$got" || die "set_cam: the rendered camera is at $got, not $*"
+	echo "camera at $got"
+}

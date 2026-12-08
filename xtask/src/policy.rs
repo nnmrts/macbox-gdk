@@ -13,6 +13,8 @@ const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
     // Source patches applied to the Wine MacBox runs on (tools/macos/patches).
     "patch",
+    // Scripts that drive and analyze the game on macOS (tools/macos/game).
+    "py", "swift",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
