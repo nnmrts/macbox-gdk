@@ -825,7 +825,7 @@ fn pick_plane(want: Option<usize>, areas: &[u64]) -> usize {
 /// shortcut: one plane, no scaling or placement, the source expected in
 /// the common state.
 extern "system" fn present(
-    _: This,
+    this: This,
     planes: u32,
     plane_parameters: *const Plane,
     _parameters: *const u8,
@@ -836,6 +836,12 @@ extern "system" fn present(
     // shortcut: PresentX does not wait behind work the queue still holds (it
     // shows the frame as far as it ran); the frame line names such work.
     pump_held(Why::Present);
+    #[cfg(windows)]
+    if crate::metal::on() {
+        crate::metal::queue::before_present(this as usize);
+    }
+    #[cfg(not(windows))]
+    let _ = this;
     // What ran is finished, before the picture and its state are looked at.
     // mac (`MACBOX_LANDER=2`): with the relay only where
     // something at the present reads what the flights write; else the

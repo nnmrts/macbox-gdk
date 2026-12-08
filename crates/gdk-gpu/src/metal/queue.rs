@@ -242,6 +242,100 @@ fn note_present_on_submit(frame: u64) {
     }
 }
 
+/// Diagnostic, `MACBOX_PRESENT_WAIT_HELD_MS=<ms>` (0, the default: off): a
+/// present on a queue that still holds work (a segment behind a fence the
+/// title has not signalled) waits up to that long for it to run first, as
+/// the console's present runs behind the queue's work. Either way presents
+/// that found their queue holding work are counted in a 5 s line.
+fn present_wait_held() -> std::time::Duration {
+    static MS: OnceLock<u64> = OnceLock::new();
+    std::time::Duration::from_millis(*MS.get_or_init(|| {
+        std::env::var("MACBOX_PRESENT_WAIT_HELD_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    }))
+}
+
+/// Before a present on `queue`: counts (and with [`present_wait_held`]
+/// waits out) work `queue` still holds.
+pub(crate) fn before_present(queue: usize) {
+    static SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    static PRESENTS: AtomicU64 = AtomicU64::new(0);
+    static HELD_AT: AtomicU64 = AtomicU64::new(0);
+    static STILL: AtomicU64 = AtomicU64::new(0);
+    static WAITED_US: AtomicU64 = AtomicU64::new(0);
+    PRESENTS.fetch_add(1, Ordering::Relaxed);
+    let holds = || {
+        run_ready();
+        state().held.holds_work(queue)
+    };
+    if holds() {
+        HELD_AT.fetch_add(1, Ordering::Relaxed);
+        let limit = present_wait_held();
+        let t0 = std::time::Instant::now();
+        let mut still = true;
+        while !limit.is_zero() && t0.elapsed() < limit {
+            std::thread::sleep(std::time::Duration::from_micros(500));
+            if !holds() {
+                still = false;
+                break;
+            }
+        }
+        WAITED_US.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if still {
+            STILL.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    let at = *since.get_or_insert_with(std::time::Instant::now);
+    if at.elapsed().as_secs() >= 5 {
+        *since = None;
+        let held = HELD_AT.swap(0, Ordering::Relaxed);
+        for (q, items, age, unmet) in state().held.blocked(&read) {
+            if age.as_millis() >= 1000 {
+                tracing::warn!(
+                    queue = format_args!("{q:#x}"),
+                    items,
+                    waited_ms = age.as_millis() as u64,
+                    ?unmet,
+                    "a queue's held work has waited over a second"
+                );
+            }
+        }
+        tracing::info!(
+            presents = PRESENTS.swap(0, Ordering::Relaxed),
+            queue_held_work = held,
+            still_held_after_wait = STILL.swap(0, Ordering::Relaxed),
+            waited_ms = WAITED_US.swap(0, Ordering::Relaxed) / 1000,
+            "presents whose queue still held work (MACBOX_PRESENT_WAIT_HELD_MS)"
+        );
+    }
+}
+
+/// Diagnostic (`MACBOX_GPU_FRAMES_AHEAD=N`, 0 to 8; unset: off): a present
+/// first has every submission so far committed, then waits until the GPU
+/// finished what was committed by the present `N` presents back (0: all of
+/// it), so the GPU runs at most `N` frames behind the title.
+fn gpu_frames_ahead(m: &super::Metal) {
+    static N: OnceLock<Option<usize>> = OnceLock::new();
+    let Some(n) = *N.get_or_init(|| std::env::var("MACBOX_GPU_FRAMES_AHEAD").ok().and_then(|v| v.parse().ok()).map(|n: usize| n.min(8)))
+    else {
+        return;
+    };
+    static SERIALS: Mutex<VecDeque<u64>> = Mutex::new(VecDeque::new());
+    flush_submits();
+    let now = COMPLETION.lock().unwrap_or_else(|e| e.into_inner()).last;
+    let target = {
+        let mut q = SERIALS.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back(now);
+        while q.len() > n + 1 {
+            q.pop_front();
+        }
+        (q.len() == n + 1).then(|| q[0])
+    };
+    if let Some(serial) = target {
+        m.wait(serial, Duration::from_secs(2));
+    }
+}
+
 /// Enqueues a present onto the async Metal submit worker so `PresentX` never
 /// stalls the title's render thread waiting for command-buffer encoding or
 /// drawable acquisition; runs synchronously only when attaching or refitting
@@ -255,6 +349,7 @@ pub(crate) fn present(
     let Some(m) = super::metal() else {
         return;
     };
+    gpu_frames_ahead(m);
     let needs_refit = !m.has_layer() || (frame.is_multiple_of(super::REFIT) && m.window_changed());
     if needs_refit {
         flush_submits();
@@ -266,12 +361,21 @@ pub(crate) fn present(
     }
     {
         let mut pending = PENDING_PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
-        while *pending >= 2 {
+        while *pending >= presents_ahead() {
             pending = PRESENT_CV.wait(pending).unwrap_or_else(|e| e.into_inner());
         }
         *pending += 1;
     }
     enqueue_submit(SubmitJob::Present { frame, size, texture, overlay });
+}
+
+/// Diagnostic (`MACBOX_PRESENTS_AHEAD`, 1 to 8; 2 by default): presents
+/// queued for the submit worker before the title's next present waits.
+fn presents_ahead() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("MACBOX_PRESENTS_AHEAD").ok().and_then(|v| v.parse().ok()).unwrap_or(2u64).clamp(1, 8)
+    })
 }
 
 /// Diagnostic (`MACBOX_METAL_SYNC=1`, off by default): each submission
