@@ -387,7 +387,8 @@ pub(crate) struct Recording {
 
 fn wave_plan_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("MACBOX_METAL_WAVE_PLAN").is_none_or(|v| v != "0"))
+    let baseline = *ON.get_or_init(|| std::env::var_os("MACBOX_METAL_WAVE_PLAN").is_none_or(|v| v != "0"));
+    crate::ab::flag("MACBOX_METAL_WAVE_PLAN", baseline, |value| value != "0")
 }
 
 const WAVE_BUF_CAP: usize = 128;

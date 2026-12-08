@@ -33,7 +33,7 @@ use std::sync::{Mutex, OnceLock};
 
 /// The switches a toggle may name, and `none`, which flips sides and
 /// changes nothing (the A/A check).
-pub(crate) const SWITCHES: [&str; 18] = [
+pub(crate) const SWITCHES: [&str; 19] = [
     "MACBOX_SYNC_EPOCH",
     "MACBOX_FLUSH_OVERLAPPING",
     "MACBOX_COPY_BACK_SPLIT",
@@ -51,6 +51,7 @@ pub(crate) const SWITCHES: [&str; 18] = [
     "MACBOX_DISPATCH_BATCH",
     "MACBOX_COPY_ORDER",
     "MACBOX_WIDENED_IN_PLACE",
+    "MACBOX_METAL_WAVE_PLAN",
     NOTHING,
 ];
 
@@ -160,6 +161,22 @@ fn after(value: Option<&str>) -> u64 {
     value
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(WORLD_DRAWS)
+}
+
+fn manual_side(text: &str) -> Option<bool> {
+    match text.trim() {
+        "A" => Some(false),
+        "B" => Some(true),
+        _ => None,
+    }
+}
+
+fn requested_side(path: &std::path::Path) -> Option<bool> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).ok()?;
+    let mut text = String::new();
+    file.take(9).read_to_string(&mut text).ok()?;
+    (text.len() <= 8).then(|| manual_side(&text)).flatten()
 }
 
 /// When the side flips: from the first frame that ran `after` draws, every
@@ -371,6 +388,7 @@ pub(crate) fn present(
         started: std::time::Instant,
         clock: Clock,
         drawn: Option<u64>,
+        control: Option<std::path::PathBuf>,
     }
     static RUN: Mutex<Option<Run>> = Mutex::new(None);
     let mut guard = RUN.lock().unwrap_or_else(|e| e.into_inner());
@@ -382,20 +400,31 @@ pub(crate) fn present(
         }
         let after = after(std::env::var("MACBOX_AB_AFTER").ok().as_deref());
         let set = std::env::var(&spec.name).ok();
-        tracing::info!(
-            switch = spec.name,
-            seconds = spec.seconds,
-            after,
-            "MACBOX_AB: {} flips every {} s from the first frame of {after} draws or more: side A as the environment \
-             sets it ({}), side B {}",
-            spec.name,
-            spec.seconds,
-            set.as_deref()
-                .map_or("unset".to_owned(), |v| format!("={v}")),
-            spec.value
-                .as_deref()
-                .map_or("the opposite".to_owned(), |v| format!("={v}")),
-        );
+        let control = std::env::var_os("MACBOX_AB_FILE").filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
+        if let Some(path) = &control {
+            tracing::info!(
+                switch = spec.name,
+                path = %path.display(),
+                side_a = set.as_deref().unwrap_or("unset"),
+                side_b = spec.value.as_deref().unwrap_or("opposite"),
+                "MACBOX_AB: waiting for A or B in the control file"
+            );
+        } else {
+            tracing::info!(
+                switch = spec.name,
+                seconds = spec.seconds,
+                after,
+                "MACBOX_AB: {} flips every {} s from the first frame of {after} draws or more: side A as the environment \
+                 sets it ({}), side B {}",
+                spec.name,
+                spec.seconds,
+                set.as_deref()
+                    .map_or("unset".to_owned(), |v| format!("={v}")),
+                spec.value
+                    .as_deref()
+                    .map_or("the opposite".to_owned(), |v| format!("={v}")),
+            );
+        }
         if spec.value.is_some()
             && spec.value.as_deref().map(str::trim) == set.as_deref().map(str::trim)
         {
@@ -407,23 +436,24 @@ pub(crate) fn present(
             started: std::time::Instant::now(),
             clock: Clock::new(spec.seconds, after),
             drawn: None,
+            control,
         });
     }
     let Some(run) = guard.as_mut() else { return };
-    let now = drawn();
-    // The first present counts nothing: its draws may be a whole loading's.
-    let draws = run.drawn.map_or(0, |last| now.saturating_sub(last));
-    run.drawn = Some(now);
-    let armed = run.clock.since.is_some();
-    let flip = run.clock.step(run.started.elapsed().as_secs_f64(), draws);
-    if !armed && run.clock.since.is_some() {
-        tracing::info!(
-            frame,
-            draws,
-            "MACBOX_AB: started, side A for {} s",
-            spec.seconds
-        );
-    }
+    let flip = if let Some(path) = &run.control {
+        frame.is_multiple_of(8).then(|| requested_side(path)).flatten().filter(|&next| next != b)
+    } else {
+        let now = drawn();
+        // The first present counts nothing: its draws may be a whole loading's.
+        let draws = run.drawn.map_or(0, |last| now.saturating_sub(last));
+        run.drawn = Some(now);
+        let armed = run.clock.since.is_some();
+        let flip = run.clock.step(run.started.elapsed().as_secs_f64(), draws);
+        if !armed && run.clock.since.is_some() {
+            tracing::info!(frame, draws, "MACBOX_AB: started, side A for {} s", spec.seconds);
+        }
+        flip
+    };
     if let Some(b) = flip {
         SIDE.store(b, Relaxed);
         FLIPPED.store(true, Relaxed);
@@ -439,7 +469,15 @@ pub(crate) fn present(
 
 #[cfg(test)]
 mod tests {
-    use super::{Clock, NOTHING, SWITCHES, Spec, after, parse};
+    use super::{Clock, NOTHING, SWITCHES, Spec, after, manual_side, parse};
+
+    #[test]
+    fn manual_control_requires_a_single_valid_side() {
+        assert_eq!(manual_side(" A\n"), Some(false));
+        assert_eq!(manual_side("B\r\n"), Some(true));
+        assert_eq!(manual_side(""), None);
+        assert_eq!(manual_side("A B"), None);
+    }
 
     fn spec(name: &str, value: Option<&str>, seconds: f64) -> Spec {
         Spec {
