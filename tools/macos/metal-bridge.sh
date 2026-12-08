@@ -24,7 +24,7 @@ so_tmp="$so.tmp.$$"
 dll_tmp="$dll.tmp.$$"
 trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 
-/usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
+/usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O3 -g -fobjc-arc -fvisibility=hidden \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/macbox_metal.so -o "$so_tmp" \
     -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework GameController <<'OBJC'
 // The unix side of MacBox's Metal backend. Wine calls these entries from
@@ -1909,6 +1909,7 @@ static u64 mfx_fg_use_clock;
 // lock-free pre-checks before `[layer nextDrawable]`.
 static _Atomic int fg_snap_valid;
 static _Atomic int fg_prev_ready;
+static _Atomic int fg_inflight_drawables;
 static id<MTLTexture> fg_depth_r32f;
 static u64 fg_depth_w, fg_depth_h, fg_depth_fmt, fg_depth_usage;
 static id<MTLTexture> fg_motion_snap;
@@ -2146,7 +2147,8 @@ static NTSTATUS present(void *p)
         u64 asked = now_ns();
         int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
                        && atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
-                       && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
+                       && atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
+                       && atomic_load_explicit(&fg_inflight_drawables, memory_order_acquire) <= 1);
         id<CAMetalDrawable> drawable_interp = want_fg ? [layer nextDrawable] : nil;
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         a->waited_ns = now_ns() - asked;
@@ -2357,7 +2359,9 @@ static NTSTATUS present(void *p)
                                 [ienc endEncoding];
 
                                 [fg_retain addObject:fg];
+                                atomic_fetch_add_explicit(&fg_inflight_drawables, 1, memory_order_relaxed);
                                 [cb_interp addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                                    atomic_fetch_sub_explicit(&fg_inflight_drawables, 1, memory_order_release);
                                     (void)fg_retain;
                                     if (done.status == MTLCommandBufferStatusError) {
                                         if (error_word) atomic_fetch_add(error_word, 1);
@@ -2476,7 +2480,9 @@ static NTSTATUS present(void *p)
         u64 shown = a->frame;
         double committed = CACurrentMediaTime(), prev_committed = last_commit_at;
         last_commit_at = committed;
+        atomic_fetch_add_explicit(&fg_inflight_drawables, 1, memory_order_relaxed);
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            atomic_fetch_sub_explicit(&fg_inflight_drawables, 1, memory_order_release);
             if (st_on && done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime)
                 note_gpu_gap(done, "the present of frame", shown, committed, prev_committed);
             if (done.status == MTLCommandBufferStatusError) {
@@ -2902,7 +2908,11 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
                     entry = e_str;
                     reflected = j_str;
                     os_unfair_lock_lock(&ir_cache_lock);
-                    if (ir_cache_dir && ir_cache.count >= 512) [ir_cache removeAllObjects];
+                    if (ir_cache_dir && ir_cache.count >= 512) {
+                        NSArray *keys = [ir_cache allKeys];
+                        NSUInteger drop = keys.count / 2;
+                        for (NSUInteger di = 0; di < drop; di++) [ir_cache removeObjectForKey:keys[di]];
+                    }
                     ir_cache[key] = @[library, entry, reflected ?: @""];
                     os_unfair_lock_unlock(&ir_cache_lock);
                 }
@@ -2987,7 +2997,11 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
             return nil;
         }
         os_unfair_lock_lock(&ir_cache_lock);
-        if (ir_cache_dir && ir_cache.count >= 512) [ir_cache removeAllObjects];
+        if (ir_cache_dir && ir_cache.count >= 512) {
+            NSArray *keys = [ir_cache allKeys];
+            NSUInteger drop = keys.count / 2;
+            for (NSUInteger di = 0; di < drop; di++) [ir_cache removeObjectForKey:keys[di]];
+        }
         ir_cache[key] = @[library, entry, reflected ?: @""];
         os_unfair_lock_unlock(&ir_cache_lock);
         if (file_path) {
@@ -3000,7 +3014,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
             [out_blob appendData:j_data];
             [out_blob appendData:bytes];
             NSString *tmp = [NSString stringWithFormat:@"%@.tmp.%d.%llu", file_path, (int)getpid(), (u64)(uintptr_t)pthread_self()];
-            if (external_cache_path(tmp) && external_cache_path(file_path) && [out_blob writeToFile:tmp atomically:YES]) {
+            if (external_cache_path(tmp) && external_cache_path(file_path) && [out_blob writeToFile:tmp atomically:NO]) {
                 rename(tmp.UTF8String, file_path.UTF8String);
             } else {
                 unlink(tmp.UTF8String);
@@ -7285,7 +7299,7 @@ static NTSTATUS rt_prebuild(void *p)
         } else {
             MTLInstanceAccelerationStructureDescriptor *inst_desc = [MTLInstanceAccelerationStructureDescriptor descriptor];
             inst_desc.instanceCount = (NSUInteger)a->count;
-            if (a->flags & 2) inst_desc.usage = MTLAccelerationStructureUsageRefit;
+            inst_desc.usage = MTLAccelerationStructureUsagePreferFastBuild | ((a->flags & 2) ? MTLAccelerationStructureUsageRefit : MTLAccelerationStructureUsageNone);
             desc = inst_desc;
         }
         MTLAccelerationStructureSizes sz = [device accelerationStructureSizesWithDescriptor:desc];
@@ -7325,7 +7339,7 @@ static NTSTATUS rt_build(void *p)
                 }
                 inst_desc.instancedAccelerationStructures = blases;
             }
-            inst_desc.usage = (a->flags & 2) ? MTLAccelerationStructureUsageRefit : MTLAccelerationStructureUsageNone;
+            inst_desc.usage = MTLAccelerationStructureUsagePreferFastBuild | ((a->flags & 2) ? MTLAccelerationStructureUsageRefit : MTLAccelerationStructureUsageNone);
             desc = inst_desc;
         }
         MTLAccelerationStructureSizes sz = [device accelerationStructureSizesWithDescriptor:desc];

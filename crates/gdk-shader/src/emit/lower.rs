@@ -33,6 +33,7 @@ mod fast_math;
 mod halves;
 mod host16;
 mod known;
+mod lshl_add;
 pub(crate) mod lds_order;
 pub(crate) mod lds_rounds;
 mod mac;
@@ -4977,9 +4978,7 @@ impl<'a> Lower<'a> {
             }
             "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let k = self.s.m.i32(u32::from(name.as_bytes()[6] - b'0'));
-                let t = self.s.m.bin(c, Bin::Shl, a, k);
-                (self.s.m.bin(c, Bin::Add, t, b), None)
+                self.lshl_add(c, u32::from(name.as_bytes()[6] - b'0'), a, b)
             }
             "s_min_u32" | "s_max_u32" | "s_min_i32" | "s_max_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);

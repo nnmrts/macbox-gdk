@@ -66,10 +66,8 @@ impl ComputeAccess {
 
     fn from_translated(t: &super::Translated) -> Self {
         use gdk_shader::{ResourceType, RootType};
-        if t.host.heap_writes {
-            return Self::CONSERVATIVE;
-        }
         let has_host_access = t.host.heap
+            || t.host.heap_writes
             || t.host.memory
             || t.host.memory_writes
             || t.host.view_marks
@@ -86,6 +84,19 @@ impl ComputeAccess {
             unbounded_tex_read: false,
             unbounded_tex_write: false,
         };
+        if t.host.heap_writes {
+            let wm = t.host.heap_write_mask();
+            out.uav_write_mask |= wm;
+            out.read_mask |= wm;
+            if wm & 1 != 0 {
+                out.unbounded_buf_write = true;
+                out.unbounded_buf_read = true;
+            }
+            if wm & 2 != 0 {
+                out.unbounded_tex_write = true;
+                out.unbounded_tex_read = true;
+            }
+        }
         let mut has_root_uav_desc = false;
         let mut has_root_srv_desc = false;
         for u in &t.used {
@@ -208,7 +219,7 @@ pub(crate) struct MetalPipeline {
     pub(crate) static_samplers: Vec<u64>,
     /// Lazy `rectangle_gs` variant for no-input-layout `TRIANGLE`-topology PSOs
     /// that the title draws with `IASetPrimitiveTopology(RECTANGLE_LIST)` (D3D12X).
-    rect_gs_src: Option<Box<RectGsSource>>,
+    rect_gs_src: std::sync::Mutex<Option<Box<RectGsSource>>>,
     rect_gs: std::sync::OnceLock<Option<(Handle, GeometrySizes)>>,
 }
 
@@ -227,8 +238,8 @@ impl MetalPipeline {
         if let Some(s) = self.geometry {
             return Some((self.handle, s));
         }
-        let src = self.rect_gs_src.as_deref()?;
         *self.rect_gs.get_or_init(|| {
+            let src = self.rect_gs_src.lock().unwrap_or_else(|e| e.into_inner()).take()?;
             let m = crate::metal::metal()?;
             let gs = gdk_shader::emit::rectangle_gs(&src.vs_dxil).ok()?;
             let p = m
@@ -533,7 +544,7 @@ impl MetalPipeline {
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
-                    rect_gs_src: None,
+                    rect_gs_src: std::sync::Mutex::new(None),
                     rect_gs: std::sync::OnceLock::new(),
                 })),
                 Err(e) => {
@@ -647,7 +658,7 @@ impl MetalPipeline {
             vertex_slots,
             rect_inputs,
             static_samplers,
-            rect_gs_src,
+            rect_gs_src: std::sync::Mutex::new(rect_gs_src),
             rect_gs: std::sync::OnceLock::new(),
         }))
     }

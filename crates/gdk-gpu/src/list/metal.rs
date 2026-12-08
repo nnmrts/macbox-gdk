@@ -366,6 +366,9 @@ pub(crate) struct Recording {
     texback_targets: Vec<crate::texback::MetalTarget>,
     /// Deferred full-target RTV/DSV clears merged into the next matching render pass.
     pending_clears: Vec<PendingClear>,
+    /// Texture handles discarded via `DiscardResource(res, NULL)` whose next render-pass
+    /// attachment load can safely use `MTLLoadActionDontCare`.
+    discarded: Vec<Handle>,
     /// Render state already emitted in the open pass (reset when a pass opens/ends).
     pass_rpipe: Option<(Handle, Handle)>,
     pass_raster: Option<(u64, u64, u64, [u32; 3], u64)>,
@@ -1505,17 +1508,16 @@ impl Recording {
 
     fn close_with(&mut self, uploads: Vec<Arc<super::Upload>>) {
         self.flush_pending_clears();
+        self.discarded.clear();
         self.end_pass();
         self.flush_compute_wave();
         if !self.texback_targets.is_empty() {
-            self.current.stream.barrier();
             for target in self.texback_targets.drain(..) {
                 if let Some((back, tex)) = crate::texback::record_metal(&mut self.current.stream, target) {
                     self.current.texbacks.push(back);
                     self.current.keep.push(tex);
                 }
             }
-            self.current.stream.barrier();
         }
         if let Some(c) = self.caches.as_mut() {
             c.clear();
@@ -2191,10 +2193,13 @@ impl Recording {
         if let Some((_, ref t, _, _, _, _, writes)) = depth {
             self.use_depth_twin(t, crate::metal::texture::DEPTH, writes);
         }
-        let mut depth = depth.map(|(a, t, dims, slice_count, view_format, stencil, _)| {
+        let mut depth = depth.map(|(mut a, t, dims, slice_count, view_format, stencil, writes)| {
             size = smallest(size, dims);
             let eff_layers = if t.kind == crate::metal::texture::kind::THREE && a.slice > 0 { 1 } else { slice_count };
             layers = layers.min(eff_layers);
+            if !writes {
+                a.store = 1;
+            }
             (a, t, view_format, stencil)
         });
         if layers == u32::MAX || layers == 0 {
@@ -2231,6 +2236,10 @@ impl Recording {
                         let c = self.pending_clears.remove(pos);
                         a.load = 1;
                         cval = c.color;
+                        self.discarded.retain(|&h| h != orig_tex);
+                    } else if let Some(dpos) = self.discarded.iter().position(|&h| h == orig_tex) {
+                        self.discarded.swap_remove(dpos);
+                        a.load = 2;
                     }
                     if layers > 1 && a.slice > 0
                         && let Some(v) = t.view((view_format, t.kind, 0, t.mips, u32::from(a.slice), layers, 0))
@@ -2268,6 +2277,11 @@ impl Recording {
                     s_load = 1;
                     sval = c.sval;
                 }
+                self.discarded.retain(|&h| h != orig_tex);
+            } else if let Some(dpos) = self.discarded.iter().position(|&h| h == orig_tex) {
+                self.discarded.swap_remove(dpos);
+                d_load = 2;
+                s_load = 2;
             }
             if layers > 1 && a.slice > 0
                 && let Some(v) = t.view((view_format, t.kind, 0, t.mips, u32::from(a.slice), layers, 0))
@@ -2628,6 +2642,22 @@ extern "system" fn close(this: This) -> crate::object::HRESULT {
     let uploads = list_uploads(this);
     with_state(this, |r| r.close_with(uploads));
     crate::object::S_OK
+}
+
+/// Records a whole-resource `DiscardResource(resource, NULL)` hint so the next
+/// render pass binding this texture can use `MTLLoadActionDontCare`.
+pub(crate) fn discard_resource(this: This, resource: This) {
+    let Some(t) = crate::metal::texture::texture(resource) else {
+        return;
+    };
+    with_state(this, |r| {
+        if !r.open_pass_uses_handle(t.handle) {
+            r.pending_clears.retain(|c| c.tex.handle != t.handle && c.resource != resource);
+            if !r.discarded.contains(&t.handle) {
+                r.discarded.push(t.handle);
+            }
+        }
+    });
 }
 
 extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate::object::HRESULT {
@@ -3171,7 +3201,12 @@ fn transition_needs_compute_barrier(before: u32, after: u32) -> bool {
     // NON_PIXEL_SHADER_RESOURCE, INDIRECT_ARGUMENT, COPY_DEST, COPY_SOURCE,
     // RAYTRACING_ACCELERATION_STRUCTURE).
     const COMPUTE_STATES: u32 = 0x8 | 0x40 | 0x200 | 0x400 | 0x800 | 0x0040_0000;
-    before == 0 || after == 0 || (before & COMPUTE_STATES) != 0 || (after & COMPUTE_STATES) != 0
+    const WRITE_STATES: u32 = 0x4 | 0x8 | 0x10 | 0x100 | 0x400 | 0x1000;
+    let touches_compute =
+        before == 0 || after == 0 || (before & COMPUTE_STATES) != 0 || (after & COMPUTE_STATES) != 0;
+    let has_write =
+        before == 0 || after == 0 || (before & WRITE_STATES) != 0 || (after & WRITE_STATES) != 0;
+    touches_compute && has_write
 }
 
 extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barrier) -> u32 {
