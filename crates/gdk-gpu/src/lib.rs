@@ -46,6 +46,9 @@ mod batch;
 mod bindless;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
+// Trainer: the title's script natives from the `cmd` channel.
+#[cfg(all(windows, feature = "diagnostics"))]
+mod natives;
 #[cfg(any(windows, test))]
 mod caption;
 #[cfg(any(windows, test))]
