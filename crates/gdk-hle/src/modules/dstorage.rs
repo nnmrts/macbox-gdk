@@ -553,7 +553,14 @@ fn work(scheduler: &'static Scheduler) {
         }
         drop(lanes);
         let started = std::time::Instant::now();
+        let traced = traced(&job.request);
+        if traced {
+            trace(&job.request, "started", job.lane, 0.0);
+        }
         let result = execute(&job.request);
+        if traced {
+            trace(&job.request, if result.is_ok() { "finished" } else { "failed" }, job.lane, started.elapsed().as_secs_f64() * 1e3);
+        }
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
@@ -926,11 +933,35 @@ impl Status {
     }
 }
 
+/// Diagnostics, `MACBOX_READ_TRACE=<text>`: logs each read whose source
+/// path contains the text when it is enqueued, started and finished.
+fn traced(request: &Request) -> bool {
+    let Some(want) = super::read_stats::trace_filter() else {
+        return false;
+    };
+    request.options & MEMORY_SOURCE == 0 && source_name(request).contains(want)
+}
+
+fn trace(request: &Request, what: &str, queue: u64, ms: f64) {
+    tracing::info!(
+        queue = format_args!("{queue:#x}"),
+        offset = format_args!("{:#x}", request.offset),
+        size = request.source_size,
+        out = request.destination_size,
+        options = format_args!("{:#x}", request.options),
+        ms = format_args!("{ms:.1}"),
+        "dstorage trace: {what}"
+    );
+}
+
 extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     // SAFETY: the title passes its request (null tolerated).
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
+    if traced(&request) {
+        trace(&request, "enqueued", this as u64, 0.0);
+    }
     queue(this, Command::Read(request));
 }
 

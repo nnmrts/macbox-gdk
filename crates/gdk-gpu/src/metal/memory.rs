@@ -916,6 +916,15 @@ impl Drop for WrapCacheGuard {
 /// (else counted in [`crossings`], and the place in the first wrap given).
 /// When called inside [`collecting`], pins the returned wrap while holding
 /// `WRAPS`' read lock so a concurrent `unwrap` cannot bury it first.
+/// The buffer, offset and bytes left of Metal GPU address `gpu` (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn place_of_gpu(gpu: u64) -> Option<(Handle, u64, u64)> {
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    map.values()
+        .find(|w| gpu >= w.gpu && gpu < w.gpu + w.len as u64)
+        .map(|w| (w.handle, w.base_offset as u64 + (gpu - w.gpu), w.len as u64 - (gpu - w.gpu)))
+}
+
 pub(crate) fn translate(va: u64, len: u64) -> Option<Place> {
     translate_checked(va, len).map(|(p, _)| p)
 }

@@ -922,6 +922,14 @@ impl Staging {
 
     /// Whether its memory may have changed since it was last detiled (an
     /// untracked texture always may).
+    fn trace(&self, what: &'static str) {
+        let Some(f) = self.footprints.first() else { return };
+        let (w, h) = (f.Footprint.Width, f.Footprint.Height);
+        if tex_trace::on(w, h) {
+            tex_trace::add(self.memory as usize, w, h, what);
+        }
+    }
+
     pub(crate) fn maybe_changed(&self) -> bool {
         self.force_refresh
             .load(std::sync::atomic::Ordering::Acquire)
@@ -945,6 +953,17 @@ impl Staging {
     /// `CHUNKS`/`BUFFERS` (allocates exclusively through `alloc`) and without
     /// entering `workers` (no rayon work-stealing contention or deadlock).
     pub(crate) fn refresh_for_worker(
+        &self,
+        alloc: &mut dyn FnMut(u64) -> Option<(ID3D12Resource, u64, *mut u8)>,
+    ) -> WorkerRefresh {
+        self.trace(tex_trace::ASKED);
+        let clean = self.pre_clean();
+        let r = self.refresh_for_worker_inner(alloc);
+        self.trace(if matches!(r, WorkerRefresh::Uploaded(_)) { tex_trace::UPLOADED } else if clean { tex_trace::CLEAN } else { tex_trace::SAME });
+        r
+    }
+
+    fn refresh_for_worker_inner(
         &self,
         alloc: &mut dyn FnMut(u64) -> Option<(ID3D12Resource, u64, *mut u8)>,
     ) -> WorkerRefresh {
@@ -1106,6 +1125,22 @@ impl Staging {
     /// Returns the bytes of title memory read, and the buffer it detiled
     /// into with the subresources detiled.
     fn refresh_now(
+        &self,
+        detile: impl FnOnce(&Self, &[u8], &[Sub]) -> Option<(ID3D12Resource, u64)>,
+    ) -> (usize, Option<Upload>) {
+        self.trace(tex_trace::ASKED);
+        let clean = self.pre_clean();
+        let r = self.refresh_now_inner(detile);
+        self.trace(if r.1.is_some() { tex_trace::UPLOADED } else if clean { tex_trace::CLEAN } else { tex_trace::SAME });
+        r
+    }
+
+    fn pre_clean(&self) -> bool {
+        !self.force_refresh.load(std::sync::atomic::Ordering::Acquire)
+            && self.tracked.as_ref().is_some_and(|t| t.clean())
+    }
+
+    fn refresh_now_inner(
         &self,
         detile: impl FnOnce(&Self, &[u8], &[Sub]) -> Option<(ID3D12Resource, u64)>,
     ) -> (usize, Option<Upload>) {
@@ -1987,6 +2022,61 @@ fn dirty_rows_enabled() -> bool {
 
 fn dirty_rows_from_env(value: Option<&std::ffi::OsStr>) -> bool {
     crate::switch::value_is_on(value)
+}
+
+
+/// Diagnostics, `MACBOX_TEX_TRACE=1920x1080,960x540` (or `any`: every
+/// texture at least 512 wide): for textures of those sizes (mip 0), once a
+/// second per texture how its refreshes ended.
+pub(crate) mod tex_trace {
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::{Mutex, OnceLock};
+    pub(crate) const ASKED: &str = "asked";
+    pub(crate) const CLEAN: &str = "clean";
+    pub(crate) const SAME: &str = "same";
+    pub(crate) const UPLOADED: &str = "uploaded";
+    fn sizes() -> &'static Option<Vec<(u32, u32)>> {
+        static SIZES: OnceLock<Option<Vec<(u32, u32)>>> = OnceLock::new();
+        SIZES.get_or_init(|| {
+            let v = std::env::var("MACBOX_TEX_TRACE").ok()?;
+            Some(
+                v.split(',')
+                    .filter_map(|s| {
+                        let (w, h) = s.split_once('x')?;
+                        Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+                    })
+                    .collect(),
+            )
+        })
+    }
+    pub(crate) fn on(w: u32, h: u32) -> bool {
+        match sizes() {
+            None => false,
+            Some(s) if s.is_empty() => w >= 1,
+            Some(s) => s.contains(&(w, h)),
+        }
+    }
+    type Counts = HashMap<usize, (u32, u32, BTreeMap<&'static str, u32>)>;
+    static COUNTS: Mutex<Option<(std::time::Instant, Counts)>> = Mutex::new(None);
+    pub(crate) fn add(memory: usize, w: u32, h: u32, what: &'static str) {
+        if what.contains("gpu_wr") || what.contains("dropped") || what.contains("target") {
+            static SEEN: Mutex<Option<std::collections::HashSet<(usize, &'static str)>>> = Mutex::new(None);
+            if SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert((memory, what)) {
+                tracing::info!(memory = format_args!("{memory:#x}"), size = format_args!("{w}x{h}"), what, "texture trace event (MACBOX_TEX_TRACE)");
+            }
+        }
+        let mut g = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (since, counts) = g.get_or_insert_with(|| (std::time::Instant::now(), HashMap::new()));
+        *counts.entry(memory).or_insert((w, h, BTreeMap::new())).2.entry(what).or_insert(0) += 1;
+        if since.elapsed().as_secs_f64() >= 1.0 {
+            let mut rows: Vec<_> = counts.drain().collect();
+            rows.sort_by_key(|r| r.0);
+            for (m, (w, h, c)) in rows {
+                tracing::info!(memory = format_args!("{m:#x}"), size = format_args!("{w}x{h}"), counts = ?c, "texture trace (MACBOX_TEX_TRACE)");
+            }
+            *since = std::time::Instant::now();
+        }
+    }
 }
 
 /// Opt-in (`MACBOX_TEXTURE_ONCE_PER_FRAME=1`): check already-uploaded

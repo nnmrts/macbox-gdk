@@ -536,6 +536,11 @@ pub extern "system" fn ReadFile(
 ) -> i32 {
     use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError, SetLastError};
     let writing = gdk_gpu::kernel_will_write(buffer as usize, len as usize);
+    let traced = super::read_stats::trace_filter().and_then(|want| {
+        let name = super::read_stats::name_of(file);
+        name.contains(want).then_some(name)
+    });
+    let called = std::time::Instant::now();
     let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
         file, buffer, len, read, overlapped,
     );
@@ -544,6 +549,22 @@ pub extern "system" fn ReadFile(
     // change it (it was 203, a variable not found, from our own setup).
     // SAFETY: a plain query of the thread's last error.
     let error = unsafe { GetLastError() };
+    if let Some(name) = traced {
+        // SAFETY: an OVERLAPPED the title passed: its offset, low then high.
+        let offset = (!overlapped.is_null()).then(|| unsafe {
+            let o = overlapped.cast::<u32>();
+            u64::from(*o.add(4)) | u64::from(*o.add(5)) << 32
+        });
+        tracing::info!(
+            file = name,
+            offset = format_args!("{:#x}", offset.unwrap_or(u64::MAX)),
+            len,
+            pending = done == 0 && error == ERROR_IO_PENDING,
+            failed = done == 0 && error != ERROR_IO_PENDING,
+            ms = format_args!("{:.1}", called.elapsed().as_secs_f64() * 1e3),
+            "read trace: ReadFile"
+        );
+    }
     // An overlapped read can still be writing the destination after the
     // call returns, when the blocks are guarded again, and a kernel write
     // into a guarded block under Wine on Rosetta stops the process for

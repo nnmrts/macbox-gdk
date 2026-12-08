@@ -575,6 +575,30 @@ impl MetalPipeline {
             Ok(t) => t,
             Err(why) => return refuse(2, why, shaders),
         };
+        // Diagnostics: the state of pipelines whose shaders `MACBOX_CENSUS_DRAWS` names.
+        #[cfg(feature = "diagnostics")]
+        if std::env::var("MACBOX_CENSUS_DRAWS")
+            .is_ok_and(|v| shaders.iter().any(|s| v.contains(&s.hash[..s.hash.len().min(16)])))
+        {
+            let d = &g.depth;
+            let r = &g.rasterizer;
+            tracing::info!(
+                shaders = ?shaders.iter().map(|s| s.hash.clone()).collect::<Vec<_>>(),
+                depth_enable = d.DepthEnable.as_bool(),
+                depth_func = d.DepthFunc.0,
+                depth_write = d.DepthWriteMask.0,
+                stencil = d.StencilEnable.as_bool(),
+                cull = r.CullMode.0,
+                ccw = r.FrontCounterClockwise.as_bool(),
+                clip = r.DepthClipEnable.as_bool(),
+                bias = r.DepthBias,
+                slope = r.SlopeScaledDepthBias,
+                dsv = g.depth_format.0,
+                rtvs = ?&g.targets.RTFormats[..g.targets.NumRenderTargets as usize].iter().map(|f| f.0).collect::<Vec<_>>(),
+                topology = g.topology.0,
+                "census pipeline state"
+            );
+        }
         let containers: Option<Vec<Vec<u8>>> = host.iter().map(|&(s, v)| container(s, v).ok()).collect();
         let Some(containers) = containers else {
             return refuse(2, "container", shaders);

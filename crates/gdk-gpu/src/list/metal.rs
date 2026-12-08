@@ -326,6 +326,13 @@ pub(crate) struct Recording {
     /// Segments closed before the current one (cut at waits), in order.
     done: Vec<Arc<Segment>>,
     current: Segment,
+    /// Snapshot (`capture::snap`): the HiZ the build just wrote, downloaded
+    /// before the list's next dispatch.
+    #[cfg(feature = "diagnostics")]
+    snap_after: Option<Arc<MetalTexture>>,
+    /// Snapshot: a cull dispatch's outputs, copied before the next dispatch.
+    #[cfg(feature = "diagnostics")]
+    snap_after_bufs: Vec<(String, u64, u64)>,
     /// The root views the last [`Recording::arguments`] put in its bytes.
     arg_fixes: ArgFixes,
     pipeline: usize,
@@ -893,6 +900,10 @@ pub(crate) fn segments(this: This) -> Vec<SubmittedSegment> {
     // SAFETY: the queue passes lists the title submits.
     let list = unsafe { &*this.cast::<List>() };
     let r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    if let Some(r) = r.as_ref() {
+        crate::capture::census_execute(r as *const Recording as usize);
+    }
     r.as_ref()
         .map(|r| r.done.iter().cloned().map(SubmittedSegment::new).collect())
         .unwrap_or_default()
@@ -1587,6 +1598,51 @@ impl Recording {
         (views, samplers)
     }
 
+    /// Census: the resources in each compute root table, for pipelines
+    /// `MACBOX_CENSUS_DRAWS` names (slot, buffer address, texture handle).
+    #[cfg(feature = "diagnostics")]
+    fn census_tables(&self) {
+        crate::capture::census_draw(self.pipeline as This, || {
+            let mut out = format!("tables rec={:#x}", self as *const Self as usize);
+            // Root views (addresses) and constants (which may hold
+            // addresses: the console passes many buffers as raw pointers).
+            for (slot, root) in self.roots.iter().enumerate().flat_map(|(k, r)| r.iter().enumerate().map(move |(i, x)| ((k, i), x))) {
+                match root {
+                    Root::View(va) => out.push_str(&format!(" [root {slot:?} view {va:#x}]")),
+                    Root::Constants(words) => {
+                        out.push_str(&format!(" [root {slot:?} consts"));
+                        for w in words.iter().take(24) {
+                            out.push_str(&format!(" {w:x}"));
+                        }
+                        out.push(']');
+                    }
+                    _ => {}
+                }
+            }
+            let Some(twin) = self.view_twin() else { return out };
+            if self.heaps[0] == 0 {
+                return out;
+            }
+            let heap = crate::descriptor::heap(self.heaps[0] as This);
+            for (slot, root) in self.roots[1].iter().enumerate() {
+                let Root::Table(handle) = root else { continue };
+                let Some(base) = heap.index(*handle) else { continue };
+                crate::capture::census_base(base);
+                out.push_str(&format!(" [root {slot} base {base}:"));
+                for k in 0..64u32 {
+                    let (gpu, len, tex) = twin.slot_resource(base + k);
+                    if tex != 0 && let Some(name) = crate::capture::metal_view_name(tex) {
+                        out.push_str(&format!(" {k}={name}"));
+                    } else if gpu != 0 || tex != 0 {
+                        out.push_str(&format!(" {k}=b{gpu:x}+{len:x}/t{tex:x}"));
+                    }
+                }
+                out.push(']');
+            }
+            out
+        });
+    }
+
     /// The bound view heap's Metal twin, else ours.
     #[inline]
     fn view_twin(&self) -> Option<&'static crate::descriptor::metal::MetalHeap> {
@@ -1916,6 +1972,111 @@ impl Recording {
                 }
             }
         }
+        // Snapshot (`capture::snap`): the HiZ build's source and the HiZ
+        // before it, and the HiZ it wrote before the next dispatch.
+        #[cfg(feature = "diagnostics")]
+        if compute && crate::capture::snap::armed() {
+            if let Some(t) = self.snap_after.take() {
+                crate::capture::snap::download(&mut self.current.stream, "hiz-new", &t);
+            }
+            for (label, va, len) in std::mem::take(&mut self.snap_after_bufs) {
+                crate::capture::snap::download_buffer(&mut self.current.stream, &label, va, len);
+            }
+            let key = crate::pipeline::census_key(self.pipeline as This);
+            const CULLS: [(&str, bool); 2] = [("55679a05", true), ("89d08e56", true)];
+            if let Some(&(hash, late)) = CULLS.iter().find(|(h, _)| key.contains(h)) {
+                let bufs: Vec<(u8, u64, u64)> = translated
+                    .used
+                    .iter()
+                    .filter(|u| u.root == RootType::Table)
+                    .filter_map(|u| {
+                        let Some(Root::Table(h)) = self.roots[roots_i].get(usize::from(u.slot)) else { return None };
+                        let at = h + u64::from(u.table_offset_dwords) * 4;
+                        let span = self.heap_spans.into_iter().flatten().find(|s| at >= s.0 && at < s.1)?;
+                        let (gpu, len, tex) = span.3.slot_resource(((at - span.0) / span.2) as u32);
+                        (tex == 0 && gpu != 0 && len != 0).then_some((u.slot, gpu, len))
+                    })
+                    .collect();
+                static CULL_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let n = CULL_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                for (k, &(slot, va, len)) in bufs.iter().enumerate() {
+                    let label = format!("{hash}-n{n}-s{k}-r{slot}");
+                    // Constants and records before; records and (late phase) the list after.
+                    if len <= 0x8000 {
+                        crate::capture::snap::download_buffer(&mut self.current.stream, &format!("{label}-pre"), va, len);
+                        self.snap_after_bufs.push((format!("{label}-post"), va, len));
+                    } else if late {
+                        self.snap_after_bufs.push((format!("{label}-post"), va, len));
+                    }
+                }
+            }
+            let tree = key.contains("55679a05") || key.contains("89d08e56");
+            let (first, last) = (key.contains("2dc60219") || key.contains("42683eeb") || tree, key.contains("823508a8"));
+            let tag = if key.contains("42683eeb") {
+                "c"
+            } else if key.contains("55679a05") {
+                "tree"
+            } else if key.contains("89d08e56") {
+                "imp"
+            } else {
+                "b"
+            };
+            if first || last {
+                let textures: Vec<Option<Arc<MetalTexture>>> = translated
+                    .used
+                    .iter()
+                    .filter(|u| u.root == RootType::Table)
+                    .map(|u| {
+                        let Some(Root::Table(h)) = self.roots[roots_i].get(usize::from(u.slot)) else { return None };
+                        let at = h + u64::from(u.table_offset_dwords) * 4;
+                        let span = self.heap_spans.into_iter().flatten().find(|s| at >= s.0 && at < s.1)?;
+                        let index = ((at - span.0) / span.2) as u32;
+                        let handle = span.3.slot_resource(index).2;
+                        span.3.depth_at(index).map(|(t, _)| t).or_else(|| span.3.texture_at(index)).or_else(|| crate::capture::snap::texture(handle))
+                    })
+                    .collect();
+                if first {
+                    for (k, t) in textures.iter().enumerate() {
+                        match t {
+                            Some(t) => crate::capture::snap::download(&mut self.current.stream, &format!("{tag}{k}"), t),
+                            None => tracing::warn!(k, "snap: the texture was not found"),
+                        }
+                    }
+                } else {
+                    self.snap_after = textures.first().cloned().flatten();
+                }
+            }
+        }
+        // Census: the slots the shader reads, as the GPU will find them.
+        #[cfg(feature = "diagnostics")]
+        if compute {
+            let rec = self as *const Self as usize;
+            let used: Vec<(u8, u64)> = translated
+                .used
+                .iter()
+                .filter(|u| u.root == RootType::Table)
+                .filter_map(|u| match self.roots[roots_i].get(usize::from(u.slot)) {
+                    Some(Root::Table(h)) => Some((u.slot, h + u64::from(u.table_offset_dwords) * 4)),
+                    _ => None,
+                })
+                .collect();
+            crate::capture::census_draw(self.pipeline as This, || {
+                let mut out = format!("used rec={rec:#x}");
+                for (slot, at) in &used {
+                    for span in self.heap_spans.into_iter().flatten() {
+                        if *at >= span.0 && *at < span.1 {
+                            let index = ((at - span.0) / span.2) as u32;
+                            let (gpu, len, tex) = span.3.slot_resource(index);
+                            match (tex != 0).then(|| crate::capture::metal_view_name(tex)).flatten() {
+                                Some(name) => out.push_str(&format!(" [{slot}:{index} {name}]")),
+                                None => out.push_str(&format!(" [{slot}:{index} b{gpu:x}+{len:x}/t{tex:x}]")),
+                            }
+                        }
+                    }
+                }
+                out
+            });
+        }
         true
     }
 
@@ -2160,6 +2321,17 @@ impl Recording {
         &mut self,
         expand: Option<(u32, u32, Option<(u64, bool, i32)>)>,
     ) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
+        // Census: which targets each pipeline draws into.
+        #[cfg(feature = "diagnostics")]
+        crate::capture::census_bind(|| {
+            let shape = |r: &RtvRecord| {
+                crate::metal::texture::texture(r.resource)
+                    .map_or_else(|| "?".to_owned(), |t| format!("{}x{}:{}/t{:x}", t.width, t.height, t.format, t.handle))
+            };
+            let colors: Vec<String> = self.colors.iter().map(|c| c.as_ref().map_or_else(|| "-".to_owned(), shape)).collect();
+            let depth = self.depth.as_ref().map_or_else(|| "-".to_owned(), shape);
+            format!("{} -> colors={} depth={depth}", crate::pipeline::census_key(self.pipeline as This), colors.join(","))
+        });
         let p = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute)?;
         self.pending_twin_uses.clear();
         let heaps = self.heap_handles();
@@ -2417,6 +2589,8 @@ fn attachment(r: &RtvRecord, depth: bool) -> Option<(Attachment, Arc<MetalTextur
         t.view((view_format, t.kind, 0, t.mips, 0, view_slices, 0))?.handle
     };
     let size = ((t.width >> level).max(1), (t.height >> level).max(1));
+    #[cfg(feature = "diagnostics")]
+    crate::capture::metal_target(&t, view_format);
     Some((Attachment { texture, level: level as u16, slice: slice as u16, load: 0, store: 0 }, t, size, slice_count, view_format))
 }
 
@@ -2483,6 +2657,8 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 }
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
+    #[cfg(feature = "diagnostics")]
+    crate::pipeline::census_bind(pipeline);
     with_state(this, |r| r.pipeline = pipeline as usize);
 }
 
@@ -2691,6 +2867,24 @@ impl Recording {
 extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
     super::count_draw();
     with(this, |r| {
+        // Census: `MACBOX_CENSUS_DRAWS=<hash>,...` logs the direct draws of
+        // pipelines with those shaders.
+        #[cfg(feature = "diagnostics")]
+        crate::capture::census_draw(r.pipeline as This, || {
+            let consts: Vec<String> = r.roots[0]
+                .iter()
+                .enumerate()
+                .filter_map(|(i, root)| match root {
+                    Root::Constants(c) => Some(format!("{i}:{c:x?}")),
+                    _ => None,
+                })
+                .collect();
+            format!(
+                "draw vertices={vertices} instances={instances} first={first} first_instance={first_instance} topology={} constants={}",
+                r.topology,
+                consts.join(";")
+            )
+        });
         if r.topology == RECTANGLE_LIST
             && crate::pipeline::metal_pipeline(r.pipeline as This).is_some_and(|p| !p.rect_inputs.is_empty())
         {
@@ -2929,6 +3123,8 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             threads = asked;
             groups = std::array::from_fn(|i| asked[i].div_ceil(group[i]));
         }
+        #[cfg(feature = "diagnostics")]
+        r.census_tables();
         let Some(p) = crate::metal::metal()
             .and(form.or_else(|| crate::pipeline::metal_pipeline(r.pipeline as This)))
             .filter(|p| p.compute)
@@ -3753,6 +3949,24 @@ impl Recording {
                 s.fix_place(5, 6, va, 4);
             }
         };
+        // A census logs each indirect call: its pipeline, the record count
+        // and the first records as title memory holds them when recorded
+        // (what the GPU wrote there last; both were found in a wrap above).
+        #[cfg(feature = "diagnostics")]
+        crate::capture::census_line(|| {
+            let words = [4usize, 5, 3, 3][kind];
+            // SAFETY: the records and count lie in wrapped title memory (checked above).
+            let read = |va: u64| unsafe { (va as *const u32).read_unaligned() };
+            let shown = max.min(4) as u64;
+            let recs: Vec<Vec<u32>> =
+                (0..shown).map(|r| (0..words as u64).map(|w| read(records_va + r * u64::from(stride) + 4 * w)).collect()).collect();
+            let count_now = count_va.map(read);
+            format!(
+                "kind={kind} max={max} count={count_now:?} records={recs:?} at={records_va:#x} gpu={:#x} count_at={count_va:#x?} pipeline=[{}]",
+                crate::metal::memory::translate_checked(records_va, 4).map_or(0, |(p, _)| p.gpu),
+                crate::pipeline::census_key(self.pipeline as This)
+            )
+        });
         let widest = crate::indirect::widest();
         if kind == 2 && held_back(self.pipeline as This) {
             return true;

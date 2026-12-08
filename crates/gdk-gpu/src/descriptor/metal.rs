@@ -620,6 +620,13 @@ impl MetalHeap {
         (e.gpu, buf_size, tex)
     }
 
+    /// The texture slot `index` views, if the heap holds it (diagnostics).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn texture_at(&self, index: u32) -> Option<Arc<crate::metal::texture::MetalTexture>> {
+        let sid = (index as usize >> 8) & (SLOT_LOCKS - 1);
+        self.slot_locks[sid].lock().unwrap_or_else(|e| e.into_inner()).get(&index).cloned()
+    }
+
     /// If slot `index` views a depth/stencil texture, returns `(texture, unordered)`.
     pub(crate) fn depth_at(&self, index: u32) -> Option<(Arc<crate::metal::texture::MetalTexture>, bool)> {
         let idx = index as usize;
@@ -1558,6 +1565,8 @@ impl MetalHeap {
     /// already submitted keeps reading the old one, and `old`, the texture
     /// it views, until then.
     fn set(&self, index: u32, entry: Entry, late: bool, old: Option<&Arc<crate::metal::texture::MetalTexture>>) {
+        #[cfg(feature = "diagnostics")]
+        crate::capture::census_slot(index, entry.gpu, late);
         let i = index as usize;
         let bit = 1u64 << (i & 63);
         if !late && self.late_bits[i >> 6].load(Ordering::Acquire) & bit == 0 {
@@ -2081,7 +2090,14 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
             match crate::resource::buffer_bytes(*resource as This) {
                 Some((at, len)) => buffer_view(at as u64, len, desc.as_ref(), unordered, meta),
                 None => match texture_entry(*resource as This, desc.as_ref(), unordered, meta) {
-                    Some(e) => e,
+                    Some(e) => {
+                        // Diagnostics: which texture this view's id stands for.
+                        #[cfg(feature = "diagnostics")]
+                        if let Some(t) = crate::metal::texture::texture(*resource as This) {
+                            crate::capture::metal_view(e.view, &t, unordered);
+                        }
+                        e
+                    }
                     None => {
                         meta.depth = None;
                         meta.texback = None;
@@ -2313,6 +2329,8 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
     let all = |n: u32, of: u32| if n == u32::MAX || n == 0 { of } else { n };
     if unordered {
         crate::metal::texture::note_unordered(&t);
+        #[cfg(feature = "diagnostics")]
+        crate::capture::metal_uav(&t);
         if crate::texback::wanted(resource) {
             meta.texback = Some(resource as usize);
         }

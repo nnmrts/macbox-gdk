@@ -361,8 +361,6 @@ pub(crate) fn evict_unused(frame: u64) {
         //    physically overwritten by a newer target (`newer.last_used > lu`)
         //    and untouched for `>= 120` frames (mathematically dead even if a
         //    stale bindless descriptor slot still names them).
-        // 3. Large (`>= 2 MiB`) cold targets untouched for `>= 600` frames
-        //    (menus, loading screens, previous scenes; small LUTs/probes stay).
         let mut target_cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
         if want_target && !target_all.is_empty() {
             // Sort by console memory start for O(N log N) overlap detection.
@@ -523,6 +521,16 @@ pub(crate) fn evict_unused(frame: u64) {
                         t.target && (age >= 120)
                     });
                     if ok && let Some(t) = m.remove(&k) {
+                        tracing::debug!(
+                            frame,
+                            age = frame.saturating_sub(t.last_used.load(Ordering::Relaxed)),
+                            live_slots = t.live_slots.load(Ordering::Relaxed),
+                            "evicted target {}x{}:{}/t{:x}",
+                            t.width,
+                            t.height,
+                            t.format,
+                            t.handle
+                        );
                         t.evicted.store(true, Ordering::Release);
                         by_remove.push((mem, k));
                         evicted.push(t);
@@ -834,10 +842,13 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
         let mut need_track_idx: Vec<usize> = Vec::new();
         for t in todo {
             if t.target || t.gpu_written.load(Ordering::Relaxed) {
+                t.trace(if t.target { "batch_target" } else { "batch_gpu_written" });
                 continue;
             }
+            t.trace("batch_asked");
             let prev_frame = t.checked.swap(frame, Ordering::Relaxed);
             if prev_frame == frame {
+                t.trace("batch_same_frame");
                 continue;
             }
             let Some(layout) = t.layout.as_ref() else { continue };
@@ -920,14 +931,17 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
             } else {
                 let sum = sampled_sum(memory, len);
                 if tried && !mip_needed && t.sum.load(Ordering::Relaxed) == sum {
+                    t.trace("batch_same_sum");
                     continue;
                 }
                 if t.uploading.swap(true, Ordering::Acquire) {
+                    t.trace("batch_busy");
                     if mip_needed {
                         t.needs_mip_upload.store(true, Ordering::Release);
                     }
                     continue;
                 }
+                t.trace("batch_dirty_untracked");
                 work.push(DirtyWork { tex: t, tracked: false, tried, copy: Vec::new(), zero: Vec::new(), sum });
             }
         }
@@ -947,6 +961,7 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
                 if keep {
                     active.push((idx, g));
                 } else {
+                    item.tex.trace(if g.is_none() { "batch_no_tracker" } else { "batch_clean" });
                     drop(g);
                     item.tex.uploading.store(false, Ordering::Release);
                 }
@@ -968,9 +983,11 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
             for (idx, (copy, zero)) in active_indices.into_iter().zip(taken) {
                 let item = slots[idx].take().unwrap();
                 if item.tried && !item.mip_needed && copy.is_empty() && zero.is_empty() {
+                    item.tex.trace("batch_taken_empty");
                     item.tex.uploading.store(false, Ordering::Release);
                     continue;
                 }
+                item.tex.trace("batch_dirty_tracked");
                 work.push(DirtyWork { tex: item.tex, tracked: true, tried: item.tried, copy, zero, sum: 0 });
             }
         }
@@ -1096,6 +1113,9 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             let gpu_w = viewed[i].tex.gpu_written.load(Ordering::Relaxed);
             let evicted = viewed[i].tex.evicted.load(Ordering::Relaxed);
             let live = viewed[i].tex.live_slots.load(Ordering::Relaxed);
+            if gpu_w {
+                viewed[i].tex.trace("viewed_dropped_gpu_written");
+            }
             let dead = gpu_w
                 || evicted
                 || (live == 0
@@ -2368,7 +2388,16 @@ impl MetalTexture {
 
     /// The GPU wrote the texture (a copy into it): mark it GPU-written so
     /// stale CPU memory is never uploaded over it (matching D3D12's `host_written`).
+    #[track_caller]
     pub(crate) fn gpu_wrote(&self) {
+        if !self.gpu_written.load(Ordering::Relaxed) {
+            if let Some(l) = self.layout.as_ref() {
+                if crate::texture::tex_trace::on(l.desc.width, l.desc.height) {
+                    let at = std::panic::Location::caller();
+                    tracing::info!(memory = format_args!("{:#x}", self.memory), size = format_args!("{}x{}", l.desc.width, l.desc.height), at = %at, "texture trace event: first GPU write (MACBOX_TEX_TRACE)");
+                }
+            }
+        }
         self.written.store(crate::frame::current(), Ordering::Relaxed);
         self.gpu_written.store(true, Ordering::Relaxed);
         self.tried.store(true, Ordering::Relaxed);
@@ -2413,12 +2442,30 @@ impl MetalTexture {
         Some(DirtyWork { tex: self.clone(), tracked, tried, copy, zero, sum })
     }
 
+    fn trace(&self, what: &'static str) {
+        if let Some(l) = self.layout.as_ref() {
+            if crate::texture::tex_trace::on(l.desc.width, l.desc.height) {
+                crate::texture::tex_trace::add(self.memory, l.desc.width, l.desc.height, what);
+            }
+        }
+    }
+
     fn take_dirty_inner(&self, frame: u64, force_check: bool) -> Option<(bool, bool, Vec<(usize, usize)>, Vec<(usize, usize)>, u64)> {
+        self.trace(if self.target { "target" } else if self.gpu_written.load(Ordering::Relaxed) { "gpu_written" } else { "asked" });
+        let r = self.take_dirty_inner2(frame, force_check);
+        if r.is_some() {
+            self.trace("dirty");
+        }
+        r
+    }
+
+    fn take_dirty_inner2(&self, frame: u64, force_check: bool) -> Option<(bool, bool, Vec<(usize, usize)>, Vec<(usize, usize)>, u64)> {
         if self.target || self.gpu_written.load(Ordering::Relaxed) {
             return None;
         }
         let prev_frame = self.checked.swap(frame, Ordering::Relaxed);
         if !force_check && prev_frame == frame {
+            self.trace("same_frame");
             return None;
         }
         let layout = self.layout.as_ref()?;
@@ -2438,21 +2485,25 @@ impl MetalTexture {
             let g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
             let Some(t) = g.as_ref() else { return None };
             if tried && !mip_needed && t.clean() {
+                self.trace("clean");
                 return None;
             }
             let (copy, zero) = t.take_split(memory, memory + len);
             if tried && !mip_needed && copy.is_empty() && zero.is_empty() {
+                self.trace("taken_empty");
                 return None;
             }
             (copy, zero, 0)
         } else {
             let sum = sampled_sum(memory, len);
             if tried && !mip_needed && self.sum.load(Ordering::Relaxed) == sum {
+                self.trace("same_sum");
                 return None;
             }
             (Vec::new(), Vec::new(), sum)
         };
         if self.uploading.swap(true, Ordering::Acquire) {
+            self.trace("busy");
             if mip_needed {
                 self.needs_mip_upload.store(true, Ordering::Release);
             }
@@ -2580,6 +2631,7 @@ impl MetalTexture {
                     pre_dirty_pis.dedup();
                 }
                 if pre_dirty_pis.is_empty() && !need_unhashed {
+                    self.trace("dirty_outside_viewed_mips");
                     self.uploading.store(false, Ordering::Release);
                     return;
                 }
@@ -2757,6 +2809,7 @@ impl MetalTexture {
             }
         }
         if plan.is_empty() {
+            self.trace(if is_tracked && changed_pages.is_empty() { "pages_hash_same" } else { "nothing_planned" });
             if is_tracked && tried {
                 for &(pi, _, _, h) in &changed_pages {
                     st.page_hashes[pi] = h;

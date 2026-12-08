@@ -584,7 +584,47 @@ fn unpack(blob: &[u8]) -> Result<Vec<u8>, ShaderError> {
     if out.len() as u64 != unpacked {
         return Err(Malformed("XBCH stream does not inflate to its stated size"));
     }
-    Ok(out)
+    Ok(patched(out))
+}
+
+/// `MACBOX_SHADER_PATCH=<hash>:<old>=<new>[;...]` (dwords in hex, as the
+/// disassembly prints them): the one place in an inflated program holding
+/// `<old>` gets `<new>`. An experiment on a title's shader, never a fix; the
+/// runtime changes the matching container's digest so that its cached
+/// translation is not used.
+fn patched(mut code: Vec<u8>) -> Vec<u8> {
+    static SPEC: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let Some(spec) = SPEC.get_or_init(|| std::env::var("MACBOX_SHADER_PATCH").ok()) else {
+        return code;
+    };
+    let words = |s: &str| -> Option<Vec<u8>> {
+        let v = s
+            .split_whitespace()
+            .map(|w| u32::from_str_radix(w, 16).ok().map(u32::to_le_bytes))
+            .collect::<Option<Vec<_>>>()?;
+        Some(v.concat())
+    };
+    for p in spec.split(';') {
+        let Some((old, new)) = p.split_once(':').and_then(|(_, r)| r.split_once('=')) else {
+            continue;
+        };
+        let (Some(old), Some(new)) = (words(old), words(new)) else {
+            continue;
+        };
+        if old.is_empty() || old.len() != new.len() {
+            continue;
+        }
+        let at: Vec<usize> = code
+            .windows(old.len())
+            .enumerate()
+            .filter(|(i, w)| i % 4 == 0 && *w == &old[..])
+            .map(|(i, _)| i)
+            .collect();
+        if let [i] = at[..] {
+            code[i..i + new.len()].copy_from_slice(&new);
+        }
+    }
+    code
 }
 
 fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {

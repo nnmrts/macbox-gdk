@@ -95,6 +95,10 @@ static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None)
 
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let patched = crate::capture::patch_shader(bytes);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let bytes = patched.as_deref().unwrap_or(bytes);
     let full = blake3::hash(bytes);
     let mut created = false;
     let shader = {
@@ -928,6 +932,26 @@ pub(crate) fn shaders_of(this: This) -> String {
     format!("{:?}", pipeline(this).shaders)
 }
 
+/// Counts a bind of `this` in a running census (`crate::capture`).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn census_bind(this: This) {
+    crate::capture::census_bind(|| census_key(this));
+}
+
+/// `this`'s shaders as a census names a pipeline (diagnostics).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn census_key(this: This) -> String {
+    if this.is_null() {
+        return "no pipeline".into();
+    }
+    let p = pipeline(this);
+    let mut s: Vec<String> = p.shaders.iter().map(|sh| format!("{}={}", sh.stage, sh.hash)).collect();
+    if p.host.skipped_shader.is_some() {
+        s.push("SKIPPED".into());
+    }
+    s.join(" ")
+}
+
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
 /// for want of a host pipeline (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -1246,6 +1270,9 @@ mod placed_uav_tests;
 /// early, in `dir` (a folder of the cache) across runs.
 #[cfg(windows)]
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
+    // The translation settings this run uses (to rerun one translation
+    // outside the title with the same ones).
+    tracing::info!(options = ?crate::shader_cache::runtime_options(), "shader translation options");
     if std::env::var_os("MACBOX_SPILL_SHADERS").is_some_and(|v| v != "0") {
         let spill = dir.with_file_name("shader-containers");
         if crate::make_dir(&spill).is_ok() {

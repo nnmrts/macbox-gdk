@@ -426,6 +426,8 @@ impl Metal {
     /// [`Metal::completed`] reaches when the GPU has finished it, or the
     /// word where decoding stopped.
     pub(crate) fn submit(&self, stream: &mut Stream) -> Result<u64, u64> {
+        #[cfg(feature = "diagnostics")]
+        crate::capture::census_submit();
         let words = stream.sealed();
         let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
         // SAFETY: the entry's struct; the stream and its argument bytes
@@ -437,6 +439,8 @@ impl Metal {
     /// [`Metal::submit`] of a stream sealed already ([`Stream::sealed`]),
     /// which nothing recorded into since.
     pub(crate) fn submit_words(&self, words: &[u64]) -> Result<u64, u64> {
+        #[cfg(feature = "diagnostics")]
+        crate::capture::census_submit();
         let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
         // SAFETY: the entry's struct; the words and the argument bytes they
         // point at outlive the call.
@@ -646,6 +650,14 @@ impl Metal {
             ..Default::default()
         };
         #[cfg(feature = "diagnostics")]
+        crate::capture::trainer_poll();
+        #[cfg(feature = "diagnostics")]
+        let shown = crate::capture::metal_present(frame);
+        #[cfg(feature = "diagnostics")]
+        if let Some(t) = &shown {
+            args.texture = t.handle;
+        }
+        #[cfg(feature = "diagnostics")]
         let pixels = {
             let (w, h) = p.size;
             let len = w.checked_mul(h).and_then(|n| n.checked_mul(4)).filter(|&n| n > 0 && n <= 256 * 1024 * 1024);
@@ -662,6 +674,8 @@ impl Metal {
         };
         #[cfg(feature = "diagnostics")]
         crate::capture::census_present(frame);
+        #[cfg(feature = "diagnostics")]
+        crate::capture::snap::present(frame);
         // SAFETY: the entry's struct and, when requested, the writable pixel buffer.
         unsafe { self.bridge.call(Call::Present, &mut args) };
         #[cfg(feature = "diagnostics")]

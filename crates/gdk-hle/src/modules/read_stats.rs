@@ -36,33 +36,48 @@ pub fn add(name: &str, bytes: u64) {
 /// once per handle.
 #[cfg(windows)]
 pub fn add_handle(handle: *mut std::ffi::c_void, bytes: u64) {
+    add(&format!("ReadFile {}", name_of(handle)), bytes);
+}
+
+/// The name of the file behind `handle`, from the title folder on (as
+/// DirectStorage names them); looked up once per handle.
+pub fn name_of(handle: *mut std::ffi::c_void) -> String {
     static NAMES: Mutex<Option<HashMap<usize, String>>> = Mutex::new(None);
-    let name = {
-        let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
-        names
-            .get_or_insert_with(HashMap::new)
-            .entry(handle as usize)
-            .or_insert_with(|| {
-                let mut path = [0u16; 512];
-                // SAFETY: a handle the title passed and our buffer with its length.
-                let n = unsafe {
-                    windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW(
-                        handle as _,
-                        path.as_mut_ptr(),
-                        path.len() as u32,
-                        0,
-                    )
-                } as usize;
-                let full = String::from_utf16_lossy(&path[..n.min(path.len())]);
-                // From the title folder on, as DirectStorage names them.
-                match full.to_ascii_lowercase().find("game-files\\") {
-                    Some(at) => full[at + "game-files\\".len()..].to_owned(),
-                    None => full,
-                }
-            })
-            .clone()
-    };
-    add(&format!("ReadFile {name}"), bytes);
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    names
+        .get_or_insert_with(HashMap::new)
+        .entry(handle as usize)
+        .or_insert_with(|| {
+            #[allow(unused_mut)]
+            let mut path = [0u16; 512];
+            #[cfg(windows)]
+            // SAFETY: a handle the title passed and our buffer with its length.
+            let n = unsafe {
+                windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW(
+                    handle as _,
+                    path.as_mut_ptr(),
+                    path.len() as u32,
+                    0,
+                )
+            } as usize;
+            #[cfg(not(windows))]
+            let n = 0usize;
+            let full = String::from_utf16_lossy(&path[..n.min(path.len())]);
+            match full.to_ascii_lowercase().find("game-files\\") {
+                Some(at) => full[at + "game-files\\".len()..].to_owned(),
+                None => full,
+            }
+        })
+        .clone()
+}
+
+/// Diagnostics, `MACBOX_READ_TRACE=<text>`: the text reads are traced for
+/// (a part of the file's name), or `None`.
+pub fn trace_filter() -> Option<&'static str> {
+    static TRACE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    TRACE
+        .get_or_init(|| std::env::var("MACBOX_READ_TRACE").ok().filter(|v| !v.is_empty()))
+        .as_deref()
 }
 
 fn report() {

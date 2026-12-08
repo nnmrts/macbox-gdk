@@ -1314,3 +1314,1200 @@ mod r32_tests {
         assert_eq!(super::to_rgba(43, 2, 1, 8, &[0; 8]), expected);
     }
 }
+
+/// `MACBOX_SHADER_PATCH=<hash>:<old>=<new>[;...]` (see
+/// `gdk_shader::native`, which patches the inflated program): the
+/// container whose content hash starts with `<hash>` gets one bit of its
+/// DXBC digest (unchecked) flipped, so it hashes anew and its cached
+/// translation is not used. An experiment, never a fix.
+pub(crate) fn patch_shader(bytes: &[u8]) -> Option<Vec<u8>> {
+    static HASHES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let hashes = HASHES.get_or_init(|| {
+        std::env::var("MACBOX_SHADER_PATCH")
+            .unwrap_or_default()
+            .split(';')
+            .filter_map(|p| p.trim().split_once(':').map(|(h, _)| h.to_owned()))
+            .filter(|h| !h.is_empty())
+            .collect()
+    });
+    if hashes.is_empty() || bytes.len() < 20 || &bytes[..4] != b"DXBC" {
+        return None;
+    }
+    let hash = blake3::hash(bytes).to_hex();
+    let want = hashes.iter().find(|h| hash.starts_with(h.as_str()))?;
+    let mut v = bytes.to_vec();
+    v[4] ^= 1;
+    tracing::warn!(hash = %want, now = %&blake3::hash(&v).to_hex()[..16], "MACBOX_SHADER_PATCH: container to be patched");
+    Some(v)
+}
+
+/// Metal: the textures this frame renders into, in first-use order (each
+/// once), for `MACBOX_PRESENT_TARGET` and the census's list of targets.
+#[allow(clippy::type_complexity)]
+static METAL_TARGETS: std::sync::Mutex<Vec<(std::sync::Arc<crate::metal::texture::MetalTexture>, u64)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn metal_targets_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| present_spec().is_some() || folder().is_some())
+}
+
+/// Metal: a pass renders into `t` (as `format`, the view's Metal format).
+pub(crate) fn metal_target(t: &std::sync::Arc<crate::metal::texture::MetalTexture>, format: u64) {
+    if !metal_targets_on() {
+        return;
+    }
+    snap::seen(t);
+    let mut v = METAL_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    if v.len() < 4096 && !v.iter().any(|(x, f)| std::sync::Arc::ptr_eq(x, t) && *f == format) {
+        v.push((t.clone(), format));
+    }
+}
+
+/// Metal, at the present of `frame`: the texture to show in place of the
+/// title's (`MACBOX_PRESENT_TARGET=<width>x<height>:<metal format>[:<n>]`),
+/// kept alive by the returned `Arc`; with a census running, the frame's
+/// targets logged. Starts the next frame's list.
+pub(crate) fn metal_present(frame: u64) -> Option<std::sync::Arc<crate::metal::texture::MetalTexture>> {
+    if !metal_targets_on() {
+        return None;
+    }
+    let targets = std::mem::take(&mut *METAL_TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
+    metal_stats(frame, &targets);
+    if CENSUS_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        let list: Vec<String> =
+            targets.iter().map(|(t, f)| format!("{}x{}:{}", t.width, t.height, f)).collect();
+        tracing::info!(frame, targets = %list.join(" "), "census targets");
+    }
+    // `<folder>/present` (same form), read at every present, wins.
+    let live = folder()
+        .and_then(|f| std::fs::read_to_string(f.join("present")).ok())
+        .and_then(|v| parse_present_spec(v.trim()));
+    let (w, h, format, n) = live.or_else(present_spec)?;
+    targets
+        .into_iter()
+        .filter(|(t, f)| u64::from(t.width) == w && t.height == h && *f as i64 == i64::from(format))
+        .nth(n)
+        .map(|(t, _)| t)
+}
+
+/// Metal: textures an unordered-access view writes (once each), for
+/// `<folder>/stats`.
+#[allow(clippy::type_complexity)]
+static METAL_UAVS: std::sync::Mutex<Vec<std::sync::Weak<crate::metal::texture::MetalTexture>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Metal: an unordered-access view of `t` was made.
+/// View id -> (texture's size and format, written as a UAV), for the
+/// census's table lines.
+static METAL_VIEWS: std::sync::Mutex<Option<std::collections::HashMap<u64, (String, bool)>>> = std::sync::Mutex::new(None);
+
+/// Records what the view id `view` of `t` shows.
+pub(crate) fn metal_view(view: u64, t: &std::sync::Arc<crate::metal::texture::MetalTexture>, unordered: bool) {
+    if view == 0 {
+        return;
+    }
+    let shape = format!("{}x{}:{}/t{:x}", t.width, t.height, t.format, t.handle);
+    METAL_VIEWS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(view, (shape, unordered));
+}
+
+/// What the view id `view` shows, if recorded: `U` before it for a UAV.
+pub(crate) fn metal_view_name(view: u64) -> Option<String> {
+    let views = METAL_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    views.as_ref()?.get(&view).map(|(s, u)| if *u { format!("U{s}") } else { s.clone() })
+}
+
+pub(crate) fn metal_uav(t: &std::sync::Arc<crate::metal::texture::MetalTexture>) {
+    if !metal_targets_on() {
+        return;
+    }
+    let mut v = METAL_UAVS.lock().unwrap_or_else(|e| e.into_inner());
+    v.retain(|w| w.strong_count() > 0);
+    if v.len() < 8192 && !v.iter().any(|w| std::ptr::eq(w.as_ptr(), std::sync::Arc::as_ptr(t))) {
+        v.push(std::sync::Arc::downgrade(t));
+    }
+}
+
+/// `<folder>/stats` (`<width>x<height>:<metal format>`, comma-separated):
+/// every 8th present while the file is there, per channel of level 0
+/// slice 0 of each texture of that kind the frame renders into or an
+/// unordered-access view writes: min, max, mean, zeros and non-finite
+/// values (float formats), to follow what a simulation holds over frames.
+/// Bytes per texel of the uncompressed Metal pixel formats.
+fn metal_texel(format: u64) -> Option<u64> {
+    Some(match format {
+        1 | 10..=14 => 1,
+        20..=25 | 30..=34 | 40..=43 => 2,
+        53..=55 | 60..=65 | 70..=74 | 80 | 81 | 90..=94 | 250 => 4,
+        103..=105 | 110..=115 => 8,
+        123..=125 => 16,
+        _ => return None,
+    })
+}
+
+/// Last fingerprint of each texture (by handle), for `metal_hashes`.
+static METAL_HASHES: std::sync::Mutex<Option<std::collections::HashMap<u64, u64>>> = std::sync::Mutex::new(None);
+
+/// Fingerprints the first slice of every live target and UAV texture of at
+/// most 1024 x 1024 in one GPU submission (every 32 frames), and appends a line to
+/// `<folder>/hashes.txt`: the frame, how many were hashed, and those whose
+/// bytes changed since the last sample (`WxH:format/t<handle>`).
+fn metal_hashes(frame: u64, targets: &[(std::sync::Arc<crate::metal::texture::MetalTexture>, u64)], dump: &[(u32, u32, u64)]) {
+    use std::io::Write;
+    let Some(m) = crate::metal::metal() else { return };
+    let mut seen: Vec<std::sync::Arc<crate::metal::texture::MetalTexture>> = targets.iter().map(|(t, _)| t.clone()).collect();
+    seen.extend(METAL_UAVS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade));
+    let mut list = Vec::new();
+    let mut total = 0u64;
+    for (i, t) in seen.iter().enumerate() {
+        if seen[..i].iter().any(|o| std::sync::Arc::ptr_eq(o, t)) {
+            continue;
+        }
+        // Up to 1024 x 1024: the simulations' sizes, not the screen's.
+        let Some(texel) = metal_texel(t.format).filter(|_| t.width <= 1024 && t.height <= 1024) else { continue };
+        let row = (u64::from(t.width) * texel).next_multiple_of(256);
+        let len = row * u64::from(t.height);
+        if len > 16 << 20 || total + len > 1 << 30 {
+            continue;
+        }
+        list.push((t.clone(), texel, row, total));
+        total += len;
+    }
+    if list.is_empty() {
+        return;
+    }
+    let Some(b) = m.new_buffer_unzeroed(total as usize) else { return };
+    let mut stream = crate::metal::Stream::default();
+    for (t, _, row, at) in &list {
+        stream.download(t.handle, 0, 0, [0; 3], [t.width, t.height, 1], b.handle, *at, *row, row * u64::from(t.height));
+    }
+    if m.submit(&mut stream).is_ok_and(|serial| m.wait(serial, std::time::Duration::from_secs(4)) >= serial) {
+        // SAFETY: the GPU is done with the buffer, `total` bytes of ours.
+        let bytes = unsafe { std::slice::from_raw_parts(b.cpu as *const u8, total as usize) };
+        let mut last = METAL_HASHES.lock().unwrap_or_else(|e| e.into_inner());
+        let last = last.get_or_insert_default();
+        let mut changed = Vec::new();
+        for (t, texel, row, at) in &list {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for y in 0..u64::from(t.height) {
+                let start = (at + y * row) as usize;
+                let line = &bytes[start..start + (u64::from(t.width) * texel) as usize];
+                let mut words = line.chunks_exact(8);
+                for w in &mut words {
+                    h = (h ^ u64::from_le_bytes(w.try_into().unwrap_or_default())).wrapping_mul(0x100_0000_01b3);
+                }
+                for &v in words.remainder() {
+                    h = (h ^ u64::from(v)).wrapping_mul(0x100_0000_01b3);
+                }
+            }
+            let before = last.insert(t.handle, h);
+            if before.is_some_and(|old| old != h) {
+                changed.push(format!("{}x{}:{}/t{:x}", t.width, t.height, t.format, t.handle));
+            }
+            if before != Some(h)
+                && dump.iter().any(|&(w, hh, f)| t.width == w && t.height == hh && t.format == f)
+                && let Some(dir) = folder()
+            {
+                let mut raw = Vec::with_capacity((u64::from(t.width) * texel * u64::from(t.height)) as usize);
+                for y in 0..u64::from(t.height) {
+                    let start = (at + y * row) as usize;
+                    raw.extend_from_slice(&bytes[start..start + (u64::from(t.width) * texel) as usize]);
+                }
+                let _ = std::fs::write(dir.join(format!("raw-{frame}-{}x{}-{}-t{:x}.bin", t.width, t.height, t.format, t.handle)), raw);
+            }
+        }
+        if let Some(f) = folder()
+            && let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(f.join("hashes.txt"))
+        {
+            let _ = writeln!(out, "frame {frame} hashed {} changed {} {}", list.len(), changed.len(), changed.join(" "));
+        }
+    }
+    m.release(b.handle);
+}
+
+fn metal_stats(frame: u64, targets: &[(std::sync::Arc<crate::metal::texture::MetalTexture>, u64)]) {
+    if !frame.is_multiple_of(8) {
+        return;
+    }
+    let Some(spec) = folder().and_then(|f| std::fs::read_to_string(f.join("stats")).ok()) else { return };
+    // `list`: the kinds there are, once, and the file removed.
+    if spec.trim() == "list" {
+        let mut kinds: std::collections::BTreeMap<(u32, u32, u64), (u32, &str)> = std::collections::BTreeMap::new();
+        for (t, _) in targets {
+            kinds.entry((t.width, t.height, t.format)).or_insert((0, "target")).0 += 1;
+        }
+        for t in METAL_UAVS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade) {
+            kinds.entry((t.width, t.height, t.format)).or_insert((0, "unordered")).0 += 1;
+        }
+        for ((w, h, f), (count, how)) in kinds {
+            tracing::info!(frame, kind = format_args!("{w}x{h}:{f}"), count, how, "stats kind");
+        }
+        if let Some(f) = folder() {
+            let _ = std::fs::remove_file(f.join("stats"));
+        }
+        return;
+    }
+    // `hash`: every texture's first slice fingerprinted; the ones whose
+    // bytes changed since the last sample written to `<folder>/hashes.txt`.
+    // `hash [WxH:format,...]`: and the textures of those kinds saved raw
+    // (`raw-<frame>-<WxH>-<format>-t<handle>.bin`, rows `width * texel`
+    // bytes) at their first sample and whenever their bytes change.
+    if let Some(rest) = spec.trim().strip_prefix("hash") {
+        if frame.is_multiple_of(32) {
+            let dump: Vec<(u32, u32, u64)> = rest
+                .split(',')
+                .filter_map(|k| {
+                    let (size, format) = k.trim().split_once(':')?;
+                    let (w, h) = size.split_once('x')?;
+                    Some((w.parse().ok()?, h.parse().ok()?, format.parse().ok()?))
+                })
+                .collect();
+            metal_hashes(frame, targets, &dump);
+        }
+        return;
+    }
+    let kinds: Vec<(u32, u32, u64)> = spec
+        .split(',')
+        .filter_map(|k| {
+            let (size, format) = k.trim().split_once(':')?;
+            let (w, h) = size.split_once('x')?;
+            Some((w.parse().ok()?, h.parse().ok()?, format.parse().ok()?))
+        })
+        .collect();
+    let Some(m) = crate::metal::metal() else { return };
+    let mut seen: Vec<std::sync::Arc<crate::metal::texture::MetalTexture>> = targets.iter().map(|(t, _)| t.clone()).collect();
+    seen.extend(METAL_UAVS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade));
+    let mut index = 0;
+    for (i, t) in seen.iter().enumerate() {
+        if seen[..i].iter().any(|o| std::sync::Arc::ptr_eq(o, t))
+            || !kinds.iter().any(|&(w, h, f)| t.width == w && t.height == h && t.format == f)
+        {
+            continue;
+        }
+        let n = index;
+        index += 1;
+        // (bytes per texel, channels, half floats)
+        let (texel, channels, half) = match t.format {
+            25 => (2u64, 1usize, true),
+            55 => (4, 1, false),
+            65 => (4, 2, true),
+            105 => (8, 2, false),
+            115 => (8, 4, true),
+            125 => (16, 4, false),
+            f => {
+                tracing::info!(frame, n, format = f, "stats: not a float format");
+                continue;
+            }
+        };
+        let row = (u64::from(t.width) * texel).next_multiple_of(256);
+        let len = (row * u64::from(t.height)) as usize;
+        let Some(b) = m.new_buffer_unzeroed(len) else { continue };
+        let mut stream = crate::metal::Stream::default();
+        stream.download(t.handle, 0, 0, [0; 3], [t.width, t.height, 1], b.handle, 0, row, row * u64::from(t.height));
+        let done = m.submit(&mut stream).is_ok_and(|serial| m.wait(serial, std::time::Duration::from_secs(2)) >= serial);
+        if done {
+            // SAFETY: the GPU is done with the buffer, `len` bytes of ours.
+            let bytes = unsafe { std::slice::from_raw_parts(b.cpu as *const u8, len) };
+            let mut lines = Vec::with_capacity(channels);
+            for c in 0..channels {
+                let (mut lo, mut hi, mut sum, mut zeros, mut bad, mut count) = (f32::MAX, f32::MIN, 0f64, 0u64, 0u64, 0u64);
+                for y in 0..t.height as usize {
+                    for x in 0..t.width as usize {
+                        let at = y * row as usize + x * texel as usize;
+                        let v = if half {
+                            let o = at + c * 2;
+                            crate::primitive::half_to_f32(u16::from_le_bytes([bytes[o], bytes[o + 1]]))
+                        } else {
+                            let o = at + c * 4;
+                            f32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+                        };
+                        if !v.is_finite() {
+                            bad += 1;
+                            continue;
+                        }
+                        zeros += u64::from(v == 0.0);
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                        sum += f64::from(v);
+                        count += 1;
+                    }
+                }
+                let mean = if count > 0 { sum / count as f64 } else { 0.0 };
+                lines.push(format!("c{c}[{lo:.4} .. {hi:.4} mean {mean:.4} zeros {zeros} bad {bad}]"));
+            }
+            tracing::info!(frame, n, size = format_args!("{}x{}:{}/t{:x}", t.width, t.height, t.format, t.handle), stats = %lines.join(" "), "stats");
+        }
+        m.release(b.handle);
+    }
+}
+
+/// Trainer channel: lines written to `<folder>/cmd` are run (in order, on a
+/// thread of their own) and the file removed; results are appended to
+/// `<folder>/cmd.out`. Memory commands for reverse engineering the title
+/// from inside its process:
+/// - `regions`: committed readable memory, by protection;
+/// - `findf <x> <y> <z> [tol]`: addresses of three consecutive f32 within
+///   `tol` (default 0.5) of x, y, z (at most 64);
+/// - `findf1 <v> [tol]`: addresses of one f32 (at most 64);
+/// - `peek <addr> [n]`: n (default 16) dwords as hex and f32;
+/// - natives (`crate::natives`): `pos`, `tp x y z`, `time h [m]`, `clock`, `pauseclock 0|1`,
+///   `weather <name>`, `weatherclear`, `freeze 0|1`, `ncall 0xID cell...`, `has 0xID...`, `natives`,
+///   `cam` (idle camera, camera angles), `heading deg`, `every 0xID cell...` (each tick), `everyclear`;
+/// - `watchw <addr> [len] [secs]`: the instruction that next writes there, and its registers;
+/// - `findd <x> <y> [tol]`: two consecutive f64 near x, y; `scandr <lo> <hi>`: f64 candidates;
+/// - `pokef <addr> <v>...`: writes f32s;
+/// - `pokeu <addr> <v>...`: writes u32s (decimal or 0x hex).
+pub(crate) fn trainer_poll() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    let Some(folder) = folder() else { return };
+    STARTED.call_once(|| {
+        let folder = folder.clone();
+        let _ = std::thread::Builder::new().name("macbox-trainer".into()).spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let cmd = folder.join("cmd");
+            let Ok(text) = std::fs::read_to_string(&cmd) else { continue };
+            let _ = std::fs::remove_file(&cmd);
+            let mut out = String::new();
+            for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                out.push_str(&format!("> {line}\n"));
+                out.push_str(&trainer_run(line));
+            }
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(folder.join("cmd.out")) {
+                let _ = f.write_all(out.as_bytes());
+            }
+        });
+    });
+}
+
+/// One dword of title memory, read through the kernel: `None` where the
+/// page is not readable (the title may free memory while a command runs).
+fn trainer_u32(at: usize) -> Option<u32> {
+    let mut b = [0u8; 4];
+    crate::host::read_into(at as *const u8, &mut b).then(|| u32::from_le_bytes(b))
+}
+
+/// `f(at, bytes, own)` over `[base, base + size)` read through the kernel
+/// in chunks, so that memory the title frees meanwhile is skipped instead
+/// of faulted on: each chunk carries up to `overlap` bytes past its own
+/// `own` bytes, for matches that start in it and end in the next. A chunk
+/// that cannot be read whole is read a page at a time, without overlap.
+fn trainer_chunks(base: usize, size: usize, overlap: usize, mut f: impl FnMut(usize, &[u8], usize)) {
+    const CHUNK: usize = 4 << 20;
+    const PAGE: usize = 4096;
+    let mut buf = vec![0u8; CHUNK + overlap];
+    let end = base + size;
+    let mut at = base;
+    while at < end {
+        let own = CHUNK.min(end - at);
+        let len = (own + overlap).min(end - at);
+        if crate::host::read_into(at as *const u8, &mut buf[..len]) {
+            f(at, &buf[..len], own);
+        } else {
+            let mut page = at;
+            while page < at + own {
+                let n = PAGE.min(at + own - page);
+                if crate::host::read_into(page as *const u8, &mut buf[..n]) {
+                    f(page, &buf[..n], n);
+                }
+                page += n;
+            }
+        }
+        at += own;
+    }
+}
+
+/// `watchw`'s state: the watched bytes, their page and its protection
+/// before, and what the faulting write left (no allocation in the handler).
+mod trainer_watch {
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst};
+    pub(super) static ADDR: AtomicUsize = AtomicUsize::new(0);
+    pub(super) static LEN: AtomicUsize = AtomicUsize::new(0);
+    pub(super) static PAGE: AtomicUsize = AtomicUsize::new(0);
+    pub(super) static OLD: AtomicU32 = AtomicU32::new(0);
+    pub(super) static ARMED: AtomicBool = AtomicBool::new(false);
+    pub(super) static HIT: AtomicBool = AtomicBool::new(false);
+    pub(super) static MISSES: AtomicU64 = AtomicU64::new(0);
+    /// rip, the written address, rsp, rax rbx rcx rdx rsi rdi rbp r8..r15.
+    pub(super) static REGS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
+
+    pub(super) fn install() {
+        use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
+        };
+        use windows_sys::Win32::System::Memory::VirtualProtect;
+        unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
+            if !ARMED.load(SeqCst) {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            // SAFETY: the system passes the exception being dispatched.
+            let (r, c) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
+            if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+                || r.NumberParameters < 2
+                || r.ExceptionInformation[0] != 1
+            {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            let at = r.ExceptionInformation[1];
+            let page = PAGE.load(SeqCst);
+            if at & !0xfff != page || !ARMED.swap(false, SeqCst) {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            let mut was = 0;
+            // SAFETY: the page we made read-only, back as it was.
+            unsafe { VirtualProtect(page as *const _, 4096, OLD.load(SeqCst), &mut was) };
+            let addr = ADDR.load(SeqCst);
+            if at >= addr && at < addr + LEN.load(SeqCst) {
+                let regs = [
+                    c.Rip, at as u64, c.Rsp, c.Rax, c.Rbx, c.Rcx, c.Rdx, c.Rsi, c.Rdi, c.Rbp, c.R8, c.R9, c.R10, c.R11, c.R12,
+                    c.R13, c.R14, c.R15, 0,
+                ];
+                for (slot, v) in REGS.iter().zip(regs) {
+                    slot.store(v, SeqCst);
+                }
+                HIT.store(true, SeqCst);
+            } else {
+                MISSES.fetch_add(1, SeqCst);
+            }
+            EXCEPTION_CONTINUE_EXECUTION
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        // SAFETY: the handler touches only this module's state and the
+        // watched page's protection, and only while armed.
+        ONCE.call_once(|| unsafe {
+            AddVectoredExceptionHandler(1, Some(on_write));
+        });
+    }
+}
+
+/// `watchw addr [len] [secs]`: the first write to `[addr, addr + len)`
+/// (default 4 bytes) within `secs` (default 5): the writing instruction,
+/// its bytes and the registers. The page is made read-only until a write
+/// to it, then put back; writes elsewhere on it re-arm the watch.
+fn trainer_watchw(addr: usize, len: usize, secs: f32) -> String {
+    use std::sync::atomic::Ordering::SeqCst;
+    use trainer_watch::*;
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+    install();
+    ADDR.store(addr, SeqCst);
+    LEN.store(len.max(1), SeqCst);
+    PAGE.store(addr & !0xfff, SeqCst);
+    HIT.store(false, SeqCst);
+    MISSES.store(0, SeqCst);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs_f32(secs);
+    while !HIT.load(SeqCst) && std::time::Instant::now() < until {
+        if !ARMED.load(SeqCst) {
+            let mut old = 0;
+            // SAFETY: a page of title memory, made read-only for a moment;
+            // the handler puts it back at the first write.
+            if unsafe { VirtualProtect((addr & !0xfff) as *const _, 4096, PAGE_READONLY, &mut old) } == 0 {
+                return "cannot protect the page\n".into();
+            }
+            OLD.store(old, SeqCst);
+            ARMED.store(true, SeqCst);
+        }
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+    if ARMED.swap(false, SeqCst) {
+        let mut was = 0;
+        // SAFETY: as above, the page back as it was.
+        unsafe { VirtualProtect((addr & !0xfff) as *const _, 4096, OLD.load(SeqCst), &mut was) };
+    }
+    if !HIT.load(SeqCst) {
+        return format!("no write in {secs}s (writes elsewhere on the page: {})\n", MISSES.load(SeqCst));
+    }
+    let r: Vec<u64> = REGS.iter().map(|v| v.load(SeqCst)).collect();
+    let names = ["rip", "at", "rsp", "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+    let mut s = String::new();
+    for (n, v) in names.iter().zip(&r) {
+        s.push_str(&format!("{n}=0x{v:x} "));
+    }
+    s.push('\n');
+    let mut code = [0u8; 64];
+    let from = r[0] as usize - 16;
+    if crate::host::read_into(from as *const u8, &mut code) {
+        s.push_str(&format!("code at rip-16: {}\n", code.iter().map(|b| format!("{b:02x}")).collect::<String>()));
+    }
+    s
+}
+
+/// A progress line in `<folder>/cmd.out` while a long command runs.
+fn trainer_progress(line: &str) {
+    use std::io::Write;
+    if let Some(folder) = folder()
+        && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(folder.join("cmd.out"))
+    {
+        let _ = writeln!(f, "... {line}");
+    }
+}
+
+/// Committed regions that can be read without a fault: (base, size, protect).
+fn trainer_regions() -> Vec<(usize, usize, u32)> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_GUARD,
+        PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
+    };
+    let mut out = Vec::new();
+    let mut at = 0x10000usize;
+    while at < 0x7FFF_FFFF_0000 {
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: queries this process's address space into a local struct.
+        let n = unsafe { VirtualQuery(at as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+        if n == 0 || mbi.RegionSize == 0 {
+            break;
+        }
+        let readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE;
+        if mbi.State == MEM_COMMIT && mbi.Protect & readable != 0 && mbi.Protect & PAGE_GUARD == 0 {
+            out.push((mbi.BaseAddress as usize, mbi.RegionSize, mbi.Protect));
+        }
+        at = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+    }
+    out
+}
+
+fn trainer_num(s: &str) -> Option<u64> {
+    s.strip_prefix("0x").map_or_else(|| s.parse().ok(), |h| u64::from_str_radix(h, 16).ok())
+}
+
+/// The trainer's kept scan addresses, with each one's last value seen.
+static TRAINER_CANDS: std::sync::Mutex<Vec<(usize, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// The first `n` kept scan addresses with their current dwords.
+fn trainer_cands(n: usize) -> String {
+    let cands = TRAINER_CANDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let regions = trainer_regions();
+    let mut s = String::new();
+    for &(a, _) in cands.iter().take(n) {
+        if regions.iter().any(|&(b, sz, _)| a >= b && a + 16 <= b + sz) {
+            let v: Vec<String> =
+                (0..4).map(|k| trainer_u32(a + k * 4).map_or_else(|| "--------".into(), |v| format!("{v:08x}"))).collect();
+            s.push_str(&format!("0x{a:x}: {}\n", v.join(" ")));
+        }
+    }
+    s
+}
+
+fn trainer_run(line: &str) -> String {
+    let w: Vec<&str> = line.split_whitespace().collect();
+    let f = |i: usize| w.get(i).and_then(|s| s.parse::<f32>().ok());
+    match w.first().copied() {
+        Some("regions") => {
+            let r = trainer_regions();
+            let mut by: std::collections::BTreeMap<u32, (usize, usize)> = Default::default();
+            for &(_, size, p) in &r {
+                let e = by.entry(p).or_default();
+                e.0 += 1;
+                e.1 += size;
+            }
+            by.iter().map(|(p, (n, s))| format!("protect=0x{p:x} regions={n} mib={}\n", s >> 20)).collect()
+        }
+        Some(c @ ("findf" | "findf1")) => {
+            let want: Vec<f32> = if c == "findf" {
+                match (f(1), f(2), f(3)) {
+                    (Some(x), Some(y), Some(z)) => vec![x, y, z],
+                    _ => return "usage: findf x y z [tol]\n".into(),
+                }
+            } else {
+                match f(1) {
+                    Some(v) => vec![v],
+                    None => return "usage: findf1 v [tol]\n".into(),
+                }
+            };
+            let tol = f(want.len() + 1).unwrap_or(0.5);
+            let mut hits = Vec::new();
+            let mut scanned = 0usize;
+            for (base, size, _) in trainer_regions() {
+                if hits.len() >= 64 {
+                    break;
+                }
+                scanned += size;
+                trainer_chunks(base, size, want.len() * 4, |at, bytes, own| {
+                    let words: Vec<f32> = bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                    for (i, win) in words.windows(want.len()).enumerate().take(own / 4) {
+                        if hits.len() < 64 && win.iter().zip(&want).all(|(a, b)| (a - b).abs() <= tol) {
+                            hits.push(at + i * 4);
+                        }
+                    }
+                });
+            }
+            let mut s = format!("scanned_mib={} hits={}\n", scanned >> 20, hits.len());
+            for h in hits {
+                s.push_str(&format!("0x{h:x}\n"));
+            }
+            s
+        }
+        // `findd x y [tol]`: addresses of two consecutive f64 within `tol`
+        // (default 0.5) of x, y in writable memory (at most 64), and
+        // `scandr lo hi`: every f64 in [lo, hi] there, kept as candidates
+        // (by their high dword, so the filters see the value change).
+        Some("findd") => {
+            let (Some(x), Some(y)) = (f(1), f(2)) else { return "usage: findd x y [tol]\n".into() };
+            let tol = f64::from(f(3).unwrap_or(0.5));
+            let (x, y) = (f64::from(x), f64::from(y));
+            let mut hits = Vec::new();
+            for (base, size, p) in trainer_regions() {
+                if p & (0x04 | 0x40) == 0 || hits.len() >= 64 {
+                    continue;
+                }
+                trainer_chunks(base & !7, size, 16, |at, bytes, own| {
+                    let words: Vec<f64> = bytes.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap_or_default())).collect();
+                    for (i, pair) in words.windows(2).enumerate().take(own / 8) {
+                        if hits.len() < 64 && (pair[0] - x).abs() <= tol && (pair[1] - y).abs() <= tol {
+                            hits.push(at + i * 8);
+                        }
+                    }
+                });
+            }
+            let mut s = format!("hits={}\n", hits.len());
+            for h in hits {
+                let mut b = [0u8; 32];
+                if crate::host::read_into(h as *const u8, &mut b) {
+                    let v: Vec<f64> = b.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap_or_default())).collect();
+                    s.push_str(&format!("0x{h:x}: {:.4} {:.4} {:.4} {:.4}\n", v[0], v[1], v[2], v[3]));
+                }
+            }
+            s
+        }
+        Some("scandr") => {
+            let (Some(lo), Some(hi)) = (f(1), f(2)) else { return "usage: scandr lo hi\n".into() };
+            let (lo, hi) = (f64::from(lo), f64::from(hi));
+            let mut hits = Vec::new();
+            for (base, size, p) in trainer_regions() {
+                if p & (0x04 | 0x40) == 0 {
+                    continue;
+                }
+                trainer_chunks(base & !7, size, 0, |at, bytes, _| {
+                    for (i, c) in bytes.chunks_exact(8).enumerate() {
+                        let v = u64::from_le_bytes(c.try_into().unwrap_or_default());
+                        let x = f64::from_bits(v);
+                        if v != 0 && x >= lo && x <= hi && hits.len() < 60_000_000 {
+                            // The high dword: what the filters compare.
+                            hits.push((at + i * 8 + 4, (v >> 32) as u32));
+                        }
+                    }
+                });
+            }
+            let n = hits.len();
+            *TRAINER_CANDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = hits;
+            format!("hits={n}\n{}", trainer_cands(16))
+        }
+        // Integer scans over writable memory: `scanu v...` (a run of
+        // dwords), then `filteru v...`, `filterchg`, `filtersame`,
+        // `filterinc`, `filterdec` narrow the kept addresses (by their first
+        // dword); `cands [n]` lists them.
+        Some("scanu") => {
+            let Some(want) = w[1..].iter().map(|s| trainer_num(s).map(|v| v as u32)).collect::<Option<Vec<u32>>>() else {
+                return "usage: scanu v...\n".into();
+            };
+            if want.is_empty() {
+                return "usage: scanu v...\n".into();
+            }
+            let mut hits = Vec::new();
+            let mut over = false;
+            for (base, size, p) in trainer_regions() {
+                if p & (0x04 | 0x40) == 0 {
+                    continue;
+                }
+                trainer_chunks(base, size, want.len() * 4, |at, bytes, own| {
+                    let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                    for (i, win) in words.windows(want.len()).enumerate().take(own / 4) {
+                        if win == want.as_slice() {
+                            if hits.len() >= 30_000_000 {
+                                over = true;
+                                return;
+                            }
+                            hits.push((at + i * 4, win[0]));
+                        }
+                    }
+                });
+            }
+            let n = hits.len();
+            *TRAINER_CANDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = hits;
+            format!("hits={n}{}\n{}", if over { " (capped)" } else { "" }, trainer_cands(16))
+        }
+        // `scanfr lo hi`: every non-zero f32 in [lo, hi] in writable memory
+        // (kept as candidates for the filters; positive floats order like
+        // their bits).
+        Some("scanfr") => {
+            let (Some(lo), Some(hi)) = (f(1), f(2)) else { return "usage: scanfr lo hi\n".into() };
+            let mut hits = Vec::new();
+            let mut over = false;
+            let regions = trainer_regions();
+            let total: usize = regions.iter().filter(|r| r.2 & (0x04 | 0x40) != 0).map(|r| r.1).sum();
+            let (mut done, mut told) = (0usize, 0usize);
+            'regions: for (base, size, p) in regions {
+                if p & (0x04 | 0x40) == 0 {
+                    continue;
+                }
+                done += size;
+                if done - told >= 1 << 30 {
+                    told = done;
+                    trainer_progress(&format!("scanfr: {} of {} MiB, {} hits", done >> 20, total >> 20, hits.len()));
+                }
+                trainer_chunks(base, size, 0, |at, bytes, _| {
+                    for (i, c) in bytes.chunks_exact(4).enumerate() {
+                        let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                        let x = f32::from_bits(v);
+                        if v != 0 && x >= lo && x <= hi {
+                            if hits.len() >= 60_000_000 {
+                                over = true;
+                                return;
+                            }
+                            hits.push((at + i * 4, v));
+                        }
+                    }
+                });
+                if over {
+                    break 'regions;
+                }
+            }
+            let n = hits.len();
+            *TRAINER_CANDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = hits;
+            format!("hits={n}{}\n{}", if over { " (capped)" } else { "" }, trainer_cands(16))
+        }
+        Some(c @ ("filteru" | "filterchg" | "filtersame" | "filterinc" | "filterdec")) => {
+            let want: Vec<u32> = w[1..].iter().filter_map(|s| trainer_num(s).map(|v| v as u32)).collect();
+            if c == "filteru" && want.is_empty() {
+                return "usage: filteru v...\n".into();
+            }
+            let regions = trainer_regions();
+            // Regions come in address order (the `VirtualQuery` walk): the
+            // last one starting at or below `a`.
+            let readable = |a: usize, n: usize| {
+                let i = regions.partition_point(|&(b, _, _)| b <= a);
+                i > 0 && regions[i - 1].0 + regions[i - 1].1 >= a + n * 4
+            };
+            let mut cands = TRAINER_CANDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let total = cands.len();
+            let mut seen = 0usize;
+            cands.retain_mut(|(a, last)| {
+                seen += 1;
+                if seen.is_multiple_of(5_000_000) {
+                    trainer_progress(&format!("{c}: {seen} of {total}"));
+                }
+                let n = want.len().max(1);
+                if !readable(*a, n) {
+                    return false;
+                }
+                let read = |k: usize| trainer_u32(*a + k * 4).unwrap_or(0xdead_beef);
+                let Some(now) = trainer_u32(*a) else { return false };
+                let keep = match c {
+                    "filteru" => (0..want.len()).all(|k| read(k) == want[k]),
+                    "filterchg" => now != *last,
+                    "filtersame" => now == *last,
+                    "filterinc" => now > *last,
+                    _ => now < *last,
+                };
+                *last = now;
+                keep
+            });
+            let n = cands.len();
+            drop(cands);
+            format!("left={n}\n{}", trainer_cands(16))
+        }
+        Some("cands") => trainer_cands(w.get(1).and_then(|s| s.parse().ok()).unwrap_or(64)),
+        // `dumpc radius name`: each kept address with the `radius` dwords
+        // either side, to `<folder>/name` (u64 address, then the dwords;
+        // unreadable ones 0xdeadbeef).
+        Some("dumpc") => {
+            let radius = w.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(16).min(1024);
+            let Some(path) = w.get(2).and_then(|n| folder().map(|f| f.join(n))) else {
+                return "usage: dumpc radius name\n".into();
+            };
+            let regions = trainer_regions();
+            let cands = TRAINER_CANDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+            let mut out = Vec::with_capacity(cands.len() * (8 + (2 * radius + 1) * 4));
+            for &(a, _) in &cands {
+                out.extend_from_slice(&(a as u64).to_le_bytes());
+                for k in 0..=2 * radius {
+                    let at = (a + k * 4).wrapping_sub(radius * 4);
+                    let ok = regions.iter().any(|&(b, sz, _)| at >= b && at + 4 <= b + sz);
+                    let v = if ok { trainer_u32(at).unwrap_or(0xdead_beef) } else { 0xdead_beef };
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            match std::fs::write(&path, &out) {
+                Ok(()) => format!("dumped {} candidates, radius {radius}\n", cands.len()),
+                Err(e) => format!("dump failed: {e}\n"),
+            }
+        }
+        // Script natives on the game's script thread (`crate::natives`).
+        Some(c @ ("natives" | "water" | "cam" | "heading" | "every" | "everyclear" | "pos" | "tp" | "time" | "clock" | "pauseclock" | "weather" | "weatherclear" | "freeze" | "ncall" | "has")) => {
+            use crate::natives as n;
+            let ped = || -> Result<[u64; 2], String> {
+                let r = n::call(&[(n::PLAYER_PED_ID, vec![])])?;
+                Ok([r[0][0], r[0][1]])
+            };
+            let int = |i: usize| w.get(i).and_then(|s| s.parse::<i64>().ok());
+            let run = || -> Result<String, String> {
+                Ok(match c {
+                    "natives" => n::status(),
+                    "has" => n::has(&w[1..].iter().filter_map(|s| trainer_num(s)).collect::<Vec<_>>()),
+                    "cam" => {
+                        let p = ped()?;
+                        let r = n::call(&[
+                            (n::IS_CINEMATIC_IDLE_CAM_RENDERING, vec![]),
+                            (n::IS_GAMEPLAY_CAM_RENDERING, vec![]),
+                            (n::GET_GAMEPLAY_CAM_ROT, vec![2]),
+                            (n::GET_GAMEPLAY_CAM_RELATIVE_HEADING, vec![]),
+                            (n::GET_GAMEPLAY_CAM_RELATIVE_PITCH, vec![]),
+                            (n::GET_ENTITY_HEADING, vec![p[0], p[1]]),
+                        ])?;
+                        let fl = |c: &[u64; 4]| f32::from_bits(c[0] as u32);
+                        let (rx, ry, rz) = n::vec_of(&r[2]);
+                        format!(
+                            "cam idle {} gameplay {} rot {rx:.2} {ry:.2} {rz:.2} rel {:.2} {:.2} heading {:.2}\n",
+                            r[0][0] as u8, r[1][0] as u8, fl(&r[3]), fl(&r[4]), fl(&r[5])
+                        )
+                    }
+                    "water" => {
+                        // At x y z, else at the player.
+                        let p = ped()?;
+                        let (x, y, z) = match (f(1), f(2), f(3)) {
+                            (Some(x), Some(y), Some(z)) => (x, y, z),
+                            _ => n::vec_of(&n::call(&[(n::GET_ENTITY_COORDS, vec![p[0], p[1], 0])])?[0]),
+                        };
+                        let v = n::vcells(x, y, z + 50.0);
+                        // The natives write the height through a pointer.
+                        let mut heights = Box::new([f32::NAN; 2]);
+                        let (a, b) = (heights.as_mut_ptr() as u64, unsafe { heights.as_mut_ptr().add(1) } as u64);
+                        let r = n::call(&[
+                            (n::GET_WATER_HEIGHT, vec![v[0], v[1], a]),
+                            (n::GET_WATER_HEIGHT_NO_WAVES, vec![v[0], v[1], b]),
+                            (n::IS_ENTITY_IN_WATER, vec![p[0], p[1]]),
+                        ])?;
+                        format!(
+                            "water at {x:.1} {y:.1}: waves {} {:.3} calm {} {:.3} player in water {}\n",
+                            r[0][0] as u8, heights[0], r[1][0] as u8, heights[1], r[2][0] as u8
+                        )
+                    }
+                    "heading" => {
+                        let Some(h) = f(1) else { return Err("usage: heading degrees".into()) };
+                        let p = ped()?;
+                        n::call(&[(n::SET_ENTITY_HEADING, vec![p[0], p[1], n::fcell(h)])])?;
+                        format!("heading {h}\n")
+                    }
+                    "every" => {
+                        let Some(id) = w.get(1).and_then(|s| trainer_num(s)) else { return Err("usage: every 0xID cell...".into()) };
+                        n::every(Some((id, w[2..].iter().filter_map(|s| trainer_num(s)).collect())))?
+                    }
+                    "everyclear" => n::every(None)?,
+                    "pos" => {
+                        let p = ped()?;
+                        let r = n::call(&[(n::GET_ENTITY_COORDS, vec![p[0], p[1], 0])])?;
+                        let (x, y, z) = n::vec_of(&r[0]);
+                        format!("pos {x:.3} {y:.3} {z:.3}\n")
+                    }
+                    "tp" => {
+                        let (Some(x), Some(y), Some(z)) = (f(1), f(2), f(3)) else { return Err("usage: tp x y z".into()) };
+                        let p = ped()?;
+                        let v = n::vcells(x, y, z);
+                        n::call(&[(n::SET_ENTITY_COORDS, vec![p[0], p[1], v[0], v[1], 0, 0, 0, 0, n::fcell(-1.0)])])?;
+                        format!("teleported to {x} {y} {z}\n")
+                    }
+                    "time" => {
+                        let (Some(h), m) = (int(1), int(2).unwrap_or(0)) else { return Err("usage: time h [m]".into()) };
+                        n::call(&[(n::SET_CLOCK_TIME, vec![h as u64, m as u64, 0, 0])])?;
+                        format!("clock set to {h:02}:{m:02}\n")
+                    }
+                    "clock" => {
+                        let r = n::call(&[(n::GET_CLOCK_HOURS, vec![]), (n::GET_CLOCK_MINUTES, vec![])])?;
+                        format!("clock {:02}:{:02}\n", r[0][0] as i32, r[1][0] as i32)
+                    }
+                    "pauseclock" => {
+                        let on = int(1).unwrap_or(1) != 0;
+                        n::call(&[(n::PAUSE_CLOCK, vec![u64::from(on), 0])])?;
+                        format!("clock {}\n", if on { "paused" } else { "running" })
+                    }
+                    "weather" => {
+                        let Some(name) = w.get(1) else { return Err("usage: weather name (sunny, am_clear, highpressure, am_mixed, fog, am_fog, am_heavyrain, am_thunder_storm, hurricane)".into()) };
+                        let h = n::joaat(name);
+                        n::call(&[(n::SET_WEATHER_TYPE, vec![u64::from(h), 1, 0, 1, n::fcell(0.0), 0, 0])])?;
+                        format!("weather {name} ({h:#010x})\n")
+                    }
+                    "weatherclear" => {
+                        n::call(&[(n::CLEAR_WEATHER_TYPE_PERSIST, vec![])])?;
+                        "weather back to normal\n".into()
+                    }
+                    "freeze" => {
+                        let on = int(1).unwrap_or(1) != 0;
+                        let p = ped()?;
+                        n::call(&[(n::FREEZE_ENTITY_POSITION, vec![p[0], p[1], u64::from(on)])])?;
+                        format!("player {}\n", if on { "frozen" } else { "free" })
+                    }
+                    _ => {
+                        let Some(id) = w.get(1).and_then(|s| trainer_num(s)) else { return Err("usage: ncall 0xID cell...".into()) };
+                        let args: Vec<u64> = w[2..].iter().filter_map(|s| trainer_num(s)).collect();
+                        let r = n::call(&[(id, args)])?;
+                        format!("ret {:#x} {:#x} {:#x} {:#x}\n", r[0][0], r[0][1], r[0][2], r[0][3])
+                    }
+                })
+            };
+            run().unwrap_or_else(|e| format!("error: {e}\n"))
+        }
+        Some("watchw") => {
+            let Some(addr) = w.get(1).and_then(|s| trainer_num(s)) else { return "usage: watchw addr [len] [secs]\n".into() };
+            let len = w.get(2).and_then(|s| s.parse().ok()).unwrap_or(4);
+            trainer_watchw(addr as usize, len, f(3).unwrap_or(5.0))
+        }
+        Some("peek") => {
+            let Some(addr) = w.get(1).and_then(|s| trainer_num(s)) else { return "usage: peek addr [n]\n".into() };
+            let n = w.get(2).and_then(|s| s.parse::<usize>().ok()).unwrap_or(16).min(1024);
+            let addr = addr as usize & !3;
+            let ok = trainer_regions().iter().any(|&(b, s, _)| addr >= b && addr + n * 4 <= b + s);
+            if !ok {
+                return "not readable\n".into();
+            }
+            let mut s = String::new();
+            for i in 0..n {
+                let Some(v) = trainer_u32(addr + i * 4) else {
+                    s.push_str(&format!("0x{:x}: not readable\n", addr + i * 4));
+                    continue;
+                };
+                s.push_str(&format!("0x{:x}: {v:08x} {}\n", addr + i * 4, f32::from_bits(v)));
+            }
+            s
+        }
+        Some(c @ ("pokef" | "pokeu")) => {
+            let Some(addr) = w.get(1).and_then(|s| trainer_num(s)) else { return "usage: poke addr v...\n".into() };
+            let vals: Option<Vec<u32>> = w[2..]
+                .iter()
+                .map(|s| if c == "pokef" { s.parse::<f32>().ok().map(f32::to_bits) } else { trainer_num(s).map(|v| v as u32) })
+                .collect();
+            let Some(vals) = vals else { return "bad value\n".into() };
+            let addr = addr as usize & !3;
+            let ok = trainer_regions().iter().any(|&(b, s, p)| {
+                addr >= b && addr + vals.len() * 4 <= b + s && p & (0x04 | 0x40) != 0
+            });
+            if !ok {
+                return "not writable\n".into();
+            }
+            // Through the kernel: a page the title freed meanwhile is left
+            // alone instead of faulted on.
+            let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            crate::host::write_mapped(addr as *mut u8, bytes.as_ptr(), bytes.len());
+            format!("wrote {}\n", vals.len())
+        }
+        _ => "commands: regions | findf x y z [tol] | findf1 v [tol] | peek addr [n] | pokef addr v.. | pokeu addr v..\n".into(),
+    }
+}
+
+/// While a census runs: table bases of the asked pipelines' draws and
+/// dispatches (`census_base`); the title's descriptor writes into the 64
+/// slots from each are logged (`census_slot`) with the Metal submissions so
+/// far (`census_submit`), to order them against the work that reads them.
+static CENSUS_BASES: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+static CENSUS_SUBMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn census_base(base: u32) {
+    let mut bases = CENSUS_BASES.lock().unwrap_or_else(|e| e.into_inner());
+    if !bases.contains(&base) {
+        bases.push(base);
+    }
+}
+
+pub(crate) fn census_slot(index: u32, gpu: u64, late: bool) {
+    if !CENSUS_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let base = CENSUS_BASES.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().find(|&b| (b..b + 64).contains(&index));
+    if let Some(base) = base {
+        tracing::info!(
+            frame = crate::frame::current(),
+            index,
+            base,
+            gpu = format_args!("{gpu:#x}"),
+            late,
+            submitted = CENSUS_SUBMITS.load(std::sync::atomic::Ordering::Relaxed),
+            "census slot write"
+        );
+    }
+}
+
+/// Census: the title executes the list recorded in `rec`.
+pub(crate) fn census_execute(rec: usize) {
+    if CENSUS_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!(frame = crate::frame::current(), rec = format_args!("{rec:#x}"), "census execute");
+    }
+}
+
+pub(crate) fn census_submit() {
+    let n = CENSUS_SUBMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if CENSUS_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!(frame = crate::frame::current(), n, "census submit");
+    }
+}
+
+/// While a census runs: a direct draw of `pipeline`, logged when one of its
+/// shaders is in `MACBOX_CENSUS_DRAWS` (comma-separated hashes).
+pub(crate) fn census_draw(pipeline: crate::object::This, what: impl FnOnce() -> String) {
+    static WANT: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    if !CENSUS_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let want = WANT.get_or_init(|| {
+        std::env::var("MACBOX_CENSUS_DRAWS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_owned())
+            .filter(|h| !h.is_empty())
+            .collect()
+    });
+    let asked = CENSUS_WANT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if want.is_empty() && asked.is_empty() {
+        return;
+    }
+    let key = crate::pipeline::census_key(pipeline);
+    if asked.iter().any(|h| h == "all") || want.iter().chain(&asked).any(|h| key.contains(h.as_str())) {
+        tracing::info!(what = %what(), pipeline = %key, submitted = CENSUS_SUBMITS.load(std::sync::atomic::Ordering::Relaxed), "census draw");
+    }
+}
+
+/// Snapshot (`<folder>/snap`, holding a frame count, read at a present):
+/// for that many frames, every level of the textures a HiZ build reads and
+/// writes, downloaded in stream order where the build's dispatches are
+/// recorded (`list::metal`, `snap_*`), and written once the GPU has long
+/// run them as `snap/<frame>-<seq>-<label>-L<level>-<w>x<h>-<format>.bin`.
+pub(crate) mod snap {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::metal::texture::MetalTexture;
+
+    static UNTIL: AtomicU64 = AtomicU64::new(0);
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    /// (frame recorded, file names and byte ranges, buffer).
+    #[allow(clippy::type_complexity)]
+    static PENDING: std::sync::Mutex<Vec<(u64, Vec<(String, usize, usize)>, crate::metal::SharedBuffer)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    /// Every render target seen, for `texture`.
+    static SEEN: std::sync::Mutex<Vec<std::sync::Weak<MetalTexture>>> = std::sync::Mutex::new(Vec::new());
+
+    pub(crate) fn seen(t: &Arc<MetalTexture>) {
+        let mut v = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if v.iter().any(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(t))) {
+            return;
+        }
+        if v.len() >= 4096 {
+            v.retain(|w| w.strong_count() > 0);
+        }
+        v.push(Arc::downgrade(t));
+    }
+
+    pub(crate) fn armed() -> bool {
+        crate::frame::current() < UNTIL.load(Ordering::Relaxed)
+    }
+
+    /// A texture a slot shows, by its handle: a depth slot's, a UAV's or a
+    /// target's.
+    pub(crate) fn texture(handle: u64) -> Option<Arc<MetalTexture>> {
+        let uavs = super::METAL_UAVS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = uavs.iter().filter_map(std::sync::Weak::upgrade).find(|t| t.handle == handle) {
+            return Some(t);
+        }
+        drop(uavs);
+        if let Some(t) = SEEN.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).find(|t| t.handle == handle) {
+            return Some(t);
+        }
+        let targets = super::METAL_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+        targets.iter().find(|(t, _)| t.handle == handle).map(|(t, _)| t.clone())
+    }
+
+    /// Records downloads of every level of `t` into `stream`, between barriers.
+    pub(crate) fn download(stream: &mut crate::metal::Stream, label: &str, t: &MetalTexture) {
+        let Some(m) = crate::metal::metal() else { return };
+        let texel = match t.format {
+            252 | 260 => 4,
+            f => match super::metal_texel(f) {
+                Some(n) => n,
+                None => {
+                    tracing::warn!(label, format = t.format, "snap: a format it cannot save");
+                    return;
+                }
+            },
+        };
+        let frame = crate::frame::current();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut parts = Vec::new();
+        let mut total = 0u64;
+        for level in 0..t.mips.max(1) {
+            let (w, h) = ((t.width >> level).max(1), (t.height >> level).max(1));
+            let row = (u64::from(w) * texel).next_multiple_of(256);
+            parts.push((level, w, h, row, total));
+            total += row * u64::from(h);
+        }
+        let Some(b) = m.new_buffer_unzeroed(total as usize) else { return };
+        stream.barrier();
+        let mut names = Vec::new();
+        for &(level, w, h, row, at) in &parts {
+            stream.download(t.handle, level, 0, [0; 3], [w, h, 1], b.handle, at, row, row * u64::from(h));
+            // Rows packed to `w * texel` when written.
+            names.push((format!("{frame}-{seq}-{label}-t{:x}-L{level}-{w}x{h}-{}", t.handle, t.format), at as usize, (row * u64::from(h)) as usize));
+        }
+        stream.barrier();
+        tracing::info!(frame, seq, label, w = t.width, h = t.height, mips = t.mips, format = t.format, "snap: downloads recorded");
+        let mut names_rows = Vec::new();
+        for ((name, at, len), &(_, w, _, row, _)) in names.into_iter().zip(&parts) {
+            names_rows.push((format!("{name}|{row}|{}", u64::from(w) * texel), at, len));
+        }
+        PENDING.lock().unwrap_or_else(|e| e.into_inner()).push((frame, names_rows, b));
+    }
+
+    /// Records a copy of title memory `va..va + len` into `stream`, between barriers.
+    pub(crate) fn download_buffer(stream: &mut crate::metal::Stream, label: &str, va: u64, len: u64) {
+        let Some(m) = crate::metal::metal() else { return };
+        // `va`: a Metal GPU address, as heap entries hold.
+        let Some((handle, offset, left)) = crate::metal::memory::place_of_gpu(va) else {
+            tracing::warn!(label, va = format_args!("{va:#x}"), len, "snap: memory not mapped");
+            return;
+        };
+        let len = len.min(left);
+        let Some(b) = m.new_buffer_unzeroed(len as usize) else { return };
+        stream.barrier();
+        stream.copy((handle, offset), (b.handle, 0), len);
+        stream.barrier();
+        let frame = crate::frame::current();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{frame}-{seq}-{label}-v{va:x}-{len}|{len}|{len}");
+        PENDING.lock().unwrap_or_else(|e| e.into_inner()).push((frame, vec![(name, 0, len as usize)], b));
+    }
+
+    /// At the present of `frame`: arms a snapshot asked for; writes the
+    /// downloads of frames long run.
+    pub(crate) fn present(frame: u64) {
+        if let Some(request) = super::folder().map(|f| f.join("snap"))
+            && request.is_file()
+        {
+            let n: u64 = std::fs::read_to_string(&request).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(6);
+            if std::fs::remove_file(&request).is_ok() {
+                UNTIL.store(frame + 1 + n, Ordering::Relaxed);
+                tracing::info!(frame, n, "snap: armed");
+            }
+        }
+        let done: Vec<_> = {
+            let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *p).into_iter().partition(|(f, ..)| f + 8 <= frame);
+            *p = keep;
+            done
+        };
+        let (Some(dir), Some(m)) = (super::folder().map(|f| f.join("snap")), crate::metal::metal()) else { return };
+        for (_, names, b) in done {
+            let _ = std::fs::create_dir_all(&dir);
+            for (spec, at, len) in names {
+                let mut it = spec.split('|');
+                let (name, row, packed) = (it.next().unwrap_or_default(), it.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(1), it.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(1));
+                // SAFETY: the GPU ran these downloads frames ago; `at + len` lies in the buffer.
+                let bytes = unsafe { std::slice::from_raw_parts((b.cpu + at) as *const u8, len) };
+                let mut out = Vec::with_capacity(len / row * packed);
+                for r in bytes.chunks(row) {
+                    out.extend_from_slice(&r[..packed.min(r.len())]);
+                }
+                let _ = std::fs::write(dir.join(format!("{name}.bin")), out);
+            }
+            m.release(b.handle);
+            tracing::info!(frame, "snap: written");
+        }
+    }
+}
