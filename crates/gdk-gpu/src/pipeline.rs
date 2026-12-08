@@ -818,6 +818,12 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Host pipelines made so far this run.
+#[cfg(windows)]
+pub(crate) fn made_so_far() -> u64 {
+    make::made_so_far()
+}
+
 /// Pipeline uses skipped since the last call because the pipeline was still
 /// compiling when the per-frame wait budget expired.
 #[cfg(windows)]

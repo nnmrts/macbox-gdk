@@ -60,6 +60,113 @@ pub(crate) fn wanted(n: u64) -> bool {
     folder().is_some() && (n.is_power_of_two() || listed(n))
 }
 
+/// Frames left in a clip: write a frame count (60 when empty) to
+/// `<folder>/clip` and that many presents in a row are saved, so motion,
+/// flicker and thresholds can be seen frame by frame.
+static CLIP_LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether Metal present `n` is saved as part of a clip (starting one if
+/// asked for).
+pub(crate) fn clip(n: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let left = CLIP_LEFT.load(Relaxed);
+    if left > 0 {
+        CLIP_LEFT.store(left - 1, Relaxed);
+        return true;
+    }
+    if !n.is_multiple_of(8) {
+        return false;
+    }
+    let Some(request) = folder().map(|folder| folder.join("clip")) else { return false };
+    if !request.is_file() || gdk_core::ensure_outside_repo(&request).is_err() {
+        return false;
+    }
+    let frames = std::fs::read_to_string(&request).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(60u64).max(1);
+    if std::fs::remove_file(&request).is_err() {
+        return false;
+    }
+    tracing::info!(frame = n, frames, "clip started");
+    CLIP_LEFT.store(frames - 1, Relaxed);
+    true
+}
+
+/// Consumes an external request for the next sampled Metal present.
+pub(crate) fn requested(n: u64) -> bool {
+    n.is_multiple_of(8) && folder().is_some_and(|folder| {
+        let request = folder.join("go");
+        request.is_file()
+            && gdk_core::ensure_outside_repo(&request).is_ok()
+            && std::fs::remove_file(request).is_ok()
+    })
+}
+
+/// A census of the pipelines some frames bind: write a frame count (8 when
+/// empty) to `<folder>/census` and the binds of that many following frames
+/// are counted by their shaders, then logged (one line per pipeline, most
+/// bound first). To compare what two views draw: the title records a
+/// frame's lists across presents, so one frame alone catches part of two.
+static CENSUS: std::sync::Mutex<Option<(u64, std::collections::HashMap<String, u32>)>> = std::sync::Mutex::new(None);
+static CENSUS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Pipelines (shader hashes, or `all`) whose tables the running census logs.
+static CENSUS_WANT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Counts a bind of the pipeline whose shaders are `shaders`, while a
+/// census runs.
+pub(crate) fn census_bind(shaders: impl FnOnce() -> String) {
+    if !CENSUS_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    if let Some((_, counts)) = CENSUS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        *counts.entry(shaders()).or_default() += 1;
+    }
+}
+
+/// While a census runs: logs one line `what` makes (an indirect call).
+pub(crate) fn census_line(what: impl FnOnce() -> String) {
+    if CENSUS_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!(frame = crate::frame::current(), what = %what(), "census indirect");
+    }
+}
+
+/// At the present of frame `n`: counts down a running census and logs it
+/// at its end, or starts one if asked for.
+pub(crate) fn census_present(n: u64) {
+    let mut census = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((left, _)) = census.as_mut() {
+        *left -= 1;
+        if *left > 0 {
+            return;
+        }
+        let Some((_, counts)) = census.take() else { return };
+        CENSUS_ON.store(false, std::sync::atomic::Ordering::Relaxed);
+        let mut counts: Vec<_> = counts.into_iter().collect();
+        counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        tracing::info!(frame = n, pipelines = counts.len(), "census: pipelines bound these frames");
+        for (shaders, binds) in counts {
+            tracing::info!(frame = n, binds, %shaders, "census");
+        }
+        return;
+    }
+    if !n.is_multiple_of(8) {
+        return;
+    }
+    let Some(request) = folder().map(|folder| folder.join("census")) else { return };
+    if !request.is_file() || gdk_core::ensure_outside_repo(&request).is_err() {
+        return;
+    }
+    // `<frames> [all | hash,hash...]`: the second word also logs the
+    // tables of those pipelines' draws and dispatches (see `census_draw`).
+    let text = std::fs::read_to_string(&request).unwrap_or_default();
+    let mut words = text.split_whitespace();
+    let frames = words.next().and_then(|s| s.parse().ok()).unwrap_or(8u64).max(1);
+    *CENSUS_WANT.lock().unwrap_or_else(|e| e.into_inner()) =
+        words.next().map(|w| w.split(',').map(str::to_owned).collect()).unwrap_or_default();
+    if std::fs::remove_file(&request).is_ok() {
+        *census = Some((frames, std::collections::HashMap::new()));
+        CENSUS_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
 pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
