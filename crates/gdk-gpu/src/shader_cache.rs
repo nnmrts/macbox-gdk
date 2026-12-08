@@ -633,9 +633,35 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
         let mut h = blake3::Hasher::new();
         h.update(&key);
         h.update(b"paired waves");
+        if let Some(max_vgprs) = std::env::var("MACBOX_PAIRED_MAX_VGPRS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .filter(|&v| v != 64)
+        {
+            h.update(b"max vgprs");
+            h.update(&max_vgprs.to_le_bytes());
+        }
         *h.finalize().as_bytes()
     } else {
         key
+    };
+    let key = {
+        let env_on = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        };
+        if env_on("MACBOX_METAL_HW_RT") && env_on("MACBOX_METAL_HW_RT_SHADERS") {
+            let mut h = blake3::Hasher::new();
+            h.update(&key);
+            h.update(b"hw rt shaders");
+            let mode = u8::from(env_on("MACBOX_METAL_HW_RT_ALL"))
+                | (u8::from(env_on("MACBOX_METAL_HW_RT_CANDIDATES")) << 1);
+            h.update(&[mode]);
+            *h.finalize().as_bytes()
+        } else {
+            key
+        }
     };
     if key == *build {
         return build;

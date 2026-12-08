@@ -118,6 +118,9 @@ pub(crate) struct RtBuildArgs {
     pub(crate) instance_offset: u64,
     pub(crate) blas_handles_ptr: u64,
     pub(crate) blas_count: u64,
+    /// Optional `const u32*` of length `count` holding per-instance 24-bit
+    /// `InstanceContributionToHitGroupIndex` values for `IRRaytracingAccelerationStructureGPUHeader`.
+    pub(crate) contrib_ptr: u64,
     /// Bit 0: wait for completion; bit 1: allow refit.
     pub(crate) flags: u64,
     pub(crate) handle: u64,
