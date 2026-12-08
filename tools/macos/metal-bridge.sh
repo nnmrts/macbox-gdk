@@ -3527,6 +3527,7 @@ enum {
     K_RESOLVE = 29, // src tex, src_lvl | src_slc<<16, dst tex, dst_lvl | dst_slc<<16, format (0: src), flags (bit0: depth)
     K_METALFX_INTERPOLATE = 31, // flags, color, prev_color, depth, motion, ui, output, mv_scale, jitter, dt|near, far|fov, aspect, pad
     K_EXPAND_RECTS_INDIRECT = 26, // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
+    K_DRAIN = 42,    // commit the command buffer here; 1: and wait until the GPU has run it
 };
 // Header bit 32 on K_BARRIER: texture-only barrier that cannot synchronize
 // indirect argument buffers, so clamp look-ahead may batch across it while
@@ -6334,6 +6335,13 @@ static NTSTATUS submit(void *p)
                                     atIndex:6 + rslot];
                     rect_expanded_next = 1;
                 }
+                break;
+            }
+            case K_DRAIN: {
+                if (len != 2) { ok = 0; break; }
+                id<MTLCommandBuffer> drain_prev = commands;
+                FLUSH_PRE_MFX();
+                if (o[0] && drain_prev != commands) [drain_prev waitUntilCompleted];
                 break;
             }
             case K_RESOLVE: {

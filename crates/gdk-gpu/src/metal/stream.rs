@@ -73,6 +73,9 @@ pub(crate) enum Kind {
     /// depth, motion vectors, and an optional crisp UI overlay.
     #[cfg(test)]
     MetalfxInterpolate = 31,
+    /// The command buffer is committed here; with 1, the encoding thread
+    /// waits until the GPU has run it ([`Stream::drain`]).
+    Drain = 42,
 }
 
 /// Parameters for [`Stream::metalfx_interpolate`].
@@ -658,6 +661,11 @@ impl Stream {
 
     pub(crate) fn stencil_ref(&mut self, front: u32, back: u32) {
         self.push(Kind::StencilRef, &[u64::from(front), u64::from(back)]);
+    }
+
+    /// Commits the command buffer here ([`Kind::Drain`]); `wait`: and waits for the GPU to run it.
+    pub(crate) fn drain(&mut self, wait: bool) {
+        self.push(Kind::Drain, &[u64::from(wait)]);
     }
 
     /// One stage's root arguments (at buffer 2) and heaps (at 0 and 1).
