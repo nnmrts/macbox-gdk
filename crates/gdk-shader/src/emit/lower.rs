@@ -37,6 +37,7 @@ mod lshl_add;
 pub(crate) mod lds_order;
 pub(crate) mod lds_rounds;
 mod mac;
+mod mask_skip;
 mod mesh;
 mod paired;
 mod quad_swap;
@@ -5286,7 +5287,7 @@ impl<'a> Lower<'a> {
     // dwords (addresses, formats, tiling) have no host value: reading them
     // stops the program.
     fn descriptor_data(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
-        const OTHER: Why = "a descriptor's address or format read as data";
+        const OTHER: Why = DESCRIPTOR_WORD;
         let Fields::Smem {
             data: Some(Operand::Scalar { code, .. }),
             ..
@@ -5381,7 +5382,7 @@ impl<'a> Lower<'a> {
                     (11 | u, 0)
                 };
                 if used.is_some_and(|u| u.kind == ResourceType::Cbv) {
-                    return Err("a constant buffer's descriptor read as data");
+                    return Err(CBV_DESCRIPTOR_WORD);
                 }
                 (props, None)
             }
@@ -5391,7 +5392,7 @@ impl<'a> Lower<'a> {
             Fields::Smem { .. } => {
                 let used = used.ok_or("a scalar-loaded buffer of unknown kind read as data")?;
                 if used.kind == ResourceType::Cbv {
-                    return Err("a constant buffer's descriptor read as data");
+                    return Err(CBV_DESCRIPTOR_WORD);
                 }
                 let props = match used.stride {
                     0 | 1 => (11 | u, 0),
@@ -11980,6 +11981,34 @@ impl<'a> Lower<'a> {
                     // A mask nothing else read as one (`Structured::joined`).
                     (None, _) => match self.x.st.joined.get(&arg) {
                         Some(&m) => self.boolean(m, qb).map_err(|w| unsupported(offset, w))?,
+                        // Data joined with masks where lanes take different
+                        // edges, every mask edge leaving out the lanes that
+                        // skipped the code writing it: their bit is 0.
+                        None if !self.uniform_join(b)
+                            && self.no_mask_lane_skipped(b, &phi.args, n) =>
+                        {
+                            self.s.m.bool(false)
+                        }
+                        // Otherwise, with console lanes, the lane's own bit of
+                        // the number, as where the wave takes one edge. A
+                        // mask held as a number (popped from memory) is
+                        // exact; other data is a reused register whose value
+                        // the compiler merges for no lane, so any bit will do.
+                        None if let Some(&Val::I32(word)) = self.vals.get(&arg)
+                            && self.console_lanes
+                            && !self.x.native.wave64 =>
+                        {
+                            self.lane_bit(qb, word, None)
+                        }
+                        // A descriptor's dword in a reused register is no
+                        // mask: the compiler merges none for these lanes.
+                        None if matches!(
+                            self.vals.get(&arg),
+                            Some(&Val::Missing(w)) if w == DESCRIPTOR_WORD || w == CBV_DESCRIPTOR_WORD
+                        ) =>
+                        {
+                            self.s.m.bool(false)
+                        }
                         None => return Err(unsupported(offset, UNTRACKED)),
                     },
                 };
@@ -11993,6 +12022,11 @@ impl<'a> Lower<'a> {
 
 #[cfg(test)]
 mod tests;
+
+/// What a descriptor's address or format dword holds as data.
+const DESCRIPTOR_WORD: Why = "a descriptor's address or format read as data";
+/// What a constant buffer's descriptor dword holds as data.
+const CBV_DESCRIPTOR_WORD: Why = "a constant buffer's descriptor read as data";
 
 struct ValueReaders {
     phis: Map<Value, Vec<Value>>,
