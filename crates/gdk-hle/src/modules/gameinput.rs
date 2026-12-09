@@ -36,11 +36,40 @@ pub fn playstation_pad_present() -> bool {
 // macOS port: input switches of our own (`MACBOX_INPUT_*`), off by default.
 #[path = "gameinput_mac.rs"]
 mod mac;
-/// A `MACBOX_KEYS` key: a letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`,
-/// `Up`, `Down`, `Left`, `Right` (the stand-in pad's table maps them to
-/// buttons).
+/// A pad button by its PlayStation 5 name.
+#[cfg(any(windows, test))]
+fn ps5_button(name: &str) -> Option<u32> {
+    Some(match name {
+        "Cross" => A,
+        "Circle" => B,
+        "Square" => X,
+        "Triangle" => Y,
+        "Options" => MENU,
+        "Create" => VIEW,
+        "L1" => LEFT_SHOULDER,
+        "R1" => RIGHT_SHOULDER,
+        "L3" => LEFT_STICK,
+        "R3" => RIGHT_STICK,
+        "DpadUp" => UP,
+        "DpadDown" => DOWN,
+        "DpadLeft" => LEFT,
+        "DpadRight" => RIGHT,
+        _ => return None,
+    })
+}
+
+/// A `MACBOX_KEYS` key: a PlayStation 5 button (`Cross`, `Circle`, `Square`,
+/// `Triangle`, `Options`, `Create`, `L1`, `R1`, `L3`, `R3`, `DpadUp`,
+/// `DpadDown`, `DpadLeft`, `DpadRight`), a letter, a digit, or `Enter`,
+/// `Esc`, `Tab`, `Back`, `Up`, `Down`, `Left`, `Right`. Scripted keys only
+/// ever reach the stand-in pad; a button name becomes the key that the
+/// active stand-in table maps to that button.
 #[cfg(any(windows, test))]
 fn virtual_key(name: &str) -> Option<u8> {
+    if let Some(bit) = ps5_button(name.trim()) {
+        let table: &[(u8, u32)] = if pc_keymap_enabled() { &PC_BUTTONS } else { &FALLBACK_BUTTONS };
+        return table.iter().find(|&&(_, b)| b == bit).map(|&(vk, _)| vk);
+    }
     Some(match name.trim() {
         "Enter" => 0x0D,
         "Esc" => 0x1B,
@@ -2414,6 +2443,16 @@ mod tests {
         for r in order {
             release(r);
         }
+    }
+
+    #[test]
+    fn ps5_names_press_their_pad_buttons() {
+        let pad = |name: &str| fallback_with(&[key(virtual_key(name).unwrap())], false).buttons;
+        for (name, bit) in [("Cross", A), ("Circle", B), ("Square", X), ("Triangle", Y), ("Options", MENU), ("Create", VIEW), ("L1", LEFT_SHOULDER), ("R1", RIGHT_SHOULDER), ("L3", LEFT_STICK), ("R3", RIGHT_STICK), ("DpadUp", UP)] {
+            assert_eq!(pad(name), bit, "{name}");
+        }
+        assert_eq!(virtual_key("Square"), Some(b'X'));
+        assert_eq!(virtual_key("Nope"), None);
     }
 
     #[test]
