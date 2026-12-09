@@ -1,0 +1,174 @@
+#!/bin/sh
+# gate: the game test suite as a landing check. Runs `cargo xtask suite run
+# --launch` on this checkout (the enabled spots and tests of spots.toml),
+# closes the game afterwards and prints a short summary: pass/fail counts and
+# the failing tests with their values. Exits 0 only when every test passed;
+# 1 when a test failed or errored or the run broke; 2 when it refused to run
+# (a setup error).
+#
+# Meant as Sommelier's repository check (docs/sommelier.md):
+#   SOMMELIER_REPO_CHECK='sh tools/macos/game/suite/gate.sh'
+#
+# It never runs next to another game: it takes Sommelier's run lock (the
+# folder $SOMMELIER_RUNS/.lock with pid, label and secs, the same lock its
+# run-title.sh and the lander's hardware tests take). It waits, without a
+# time limit, as long as:
+#   - the hold file exists ($MACBOX_SUITE_HOLD, default ~/.macbox-suite-hold);
+#   - Sommelier's pause file $SOMMELIER_RUNS/.pause exists;
+#   - the game already runs (someone is playing);
+#   - the run lock is taken by a live owner.
+# Waiting holds up the lander, so nothing lands meanwhile, and no batch is
+# blamed for it; a line every 10 minutes says why it waits. It refuses only
+# when SOMMELIER_RUNS is not set or jq is missing.
+# Every refusal prints exactly one line that starts with the fixed marker
+#   macbox-gate: refused: <reason>
+# so the lander can retry instead of splitting the batch: add
+# `macbox-gate: refused` to LANDER_INFRA_PATTERNS (docs/sommelier.md). Output
+# the gate relays from the suite has that marker defused, so only the gate's
+# own refusal matches.
+#
+# Settings:
+#   SOMMELIER_RUNS       Sommelier's runs folder (required: it holds the lock)
+#   MACBOX_SUITE_SPOTS   spot ids, comma-separated (default: the enabled spots)
+#   MACBOX_SUITE_TESTS   tests as spot:test, comma-separated (default: the
+#                        enabled tests)
+#   MACBOX_SUITE_ENV     extra launch environment, "VAR=value ..."
+#   MACBOX_GATE_SECS     the run time written to the lock for Sommelier's
+#                        watchdog (1500)
+#   GAME_OUT             as in ../lib.sh; results and frames go to
+#                        $GAME_OUT/suite/<time>/ and stay on this Mac
+#   MACBOX_GATE_POLL     seconds between checks while it waits (60)
+#   MACBOX_GATE_FAKE_RUNNING=1  treat the game as running (tests the wait
+#                        without a game)
+
+ROOT=$(cd "$(dirname "$0")/../../../.." && pwd)
+GAME_OUT=${GAME_OUT:-$HOME/Library/Caches/macbox-gdk/game}
+HOLD=${MACBOX_SUITE_HOLD:-$HOME/.macbox-suite-hold}
+
+refuse() {
+	echo "macbox-gate: refused: $*"
+	exit 2
+}
+
+# Relays suite output with the refusal marker defused (the lander matches it
+# without regard to case).
+relay() {
+	sed 's/[Gg][Aa][Tt][Ee]: [Rr][Ee][Ff][Uu][Ss][Ee][Dd]/gate (relayed) refused/g'
+}
+
+# The same check as game_running in ../lib.sh.
+game_running() {
+	[ "${MACBOX_GATE_FAKE_RUNNING:-0}" = 1 ] && return 0
+	pgrep -f 'gdk-run[.]exe' >/dev/null
+}
+
+[ -n "${SOMMELIER_RUNS:-}" ] || refuse "SOMMELIER_RUNS is not set (the folder of Sommelier's run lock)"
+command -v jq >/dev/null || refuse "jq is missing (it reads results.json)"
+LOCK=$SOMMELIER_RUNS/.lock
+
+POLL=${MACBOX_GATE_POLL:-60}
+
+# The first reason not to start a game, or nothing.
+busy() {
+	if [ -e "$HOLD" ]; then
+		echo "hold file $HOLD exists"
+	elif [ -e "$SOMMELIER_RUNS/.pause" ]; then
+		echo "Sommelier's pause file $SOMMELIER_RUNS/.pause exists"
+	elif game_running; then
+		echo "the game is already running"
+	fi
+}
+
+# Waits until nothing keeps the game from starting, saying why every 10
+# minutes.
+wait_free() {
+	since=0
+	while why=$(busy) && [ -n "$why" ]; do
+		[ $((since % 600)) -lt "$POLL" ] && echo "macbox-gate: waiting ($since s): $why"
+		sleep "$POLL"
+		since=$((since + POLL))
+	done
+}
+wait_free
+
+# Sommelier's run lock, taken over from an owner that is gone, as in its
+# run-title.sh.
+mkdir -p "$SOMMELIER_RUNS"
+waited=0
+until mkdir "$LOCK" 2>/dev/null; do
+	owner=$(cat "$LOCK/pid" 2>/dev/null)
+	if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then
+		rm -rf "$LOCK"
+		continue
+	fi
+	[ $((waited % 600)) -lt 5 ] && echo "macbox-gate: waiting ($waited s): the run lock is held by '$(cat "$LOCK/label" 2>/dev/null)'"
+	sleep 5
+	waited=$((waited + 5))
+done
+echo $$ > "$LOCK/pid"
+echo game-suite > "$LOCK/label"
+echo "${MACBOX_GATE_SECS:-1500}" > "$LOCK/secs"
+release() {
+	[ "$(cat "$LOCK/pid" 2>/dev/null)" = $$ ] && rm -rf "$LOCK"
+}
+trap release EXIT
+trap 'exit 130' INT TERM
+
+# Someone may have started playing while this waited for the lock: wait
+# again without holding it, then take it again.
+while [ -n "$(busy)" ]; do
+	release
+	wait_free
+	until mkdir "$LOCK" 2>/dev/null; do sleep 5; done
+	echo $$ > "$LOCK/pid"
+	echo game-suite > "$LOCK/label"
+	echo "${MACBOX_GATE_SECS:-1500}" > "$LOCK/secs"
+done
+
+# From here on the game is ours: close it however the run ends.
+trap 'sh "$ROOT/tools/macos/game/stop.sh" >/dev/null 2>&1; release' EXIT
+
+OUT=$GAME_OUT/suite/$(date +%Y%m%d-%H%M%S)
+mkdir -p "$OUT"
+cd "$ROOT" || exit 1
+set -- suite run --launch --out "$OUT"
+[ -n "${MACBOX_SUITE_SPOTS:-}" ] && set -- "$@" --spots "$MACBOX_SUITE_SPOTS"
+[ -n "${MACBOX_SUITE_TESTS:-}" ] && set -- "$@" --tests "$MACBOX_SUITE_TESTS"
+[ -n "${MACBOX_SUITE_ENV:-}" ] && set -- "$@" --env "$MACBOX_SUITE_ENV"
+# Build the game first: the suite's launch builds too, but inside its wait for
+# the game window, which a cold build in a fresh checkout outlasts.
+if ! cargo build --quiet --release -p gdk-run --features diagnostics --target x86_64-pc-windows-gnullvm > "$OUT/build.log" 2>&1; then
+	echo "suite: the game build failed, last lines of $OUT/build.log:"
+	tail -5 "$OUT/build.log" | cut -c1-200 | relay
+	exit 1
+fi
+if ! cargo run --quiet --package xtask -- "$@" > "$OUT/gate.log" 2>&1; then
+	echo "suite: the run itself failed, last lines of $OUT/gate.log:"
+	tail -5 "$OUT/gate.log" | cut -c1-200 | relay
+	exit 1
+fi
+
+R=$OUT/results.json
+[ -s "$R" ] || {
+	echo "suite: no results.json in $OUT"
+	exit 1
+}
+jq -r '
+	def limits: [
+		(.limits.min // empty | "min \(.)"),
+		(.limits.max // empty | "max \(.)"),
+		(.limits.max_moving // empty | "max_moving \(.)")
+	] | join(", ");
+	[.spots[]? as $s | $s.tests[]? | . + {full: "\($s.id):\(.id)"}] as $t
+	| def n(s): $t | map(select(.status == s)) | length;
+	"suite \(.state // "unknown"): \(n("pass")) pass, \(n("fail")) fail, \(n("error")) error, \(n("info")) info",
+	(.error // empty | "  run error: \(tostring | gsub("\n"; " ") | .[0:200])"),
+	($t[] | select(.status != "pass" and .status != "info")
+		| "  \(.status // "?" | ascii_upcase) \(.full) value \(.value // "none")"
+		+ (limits | if . == "" then "" else " (\(.))" end)
+		+ ((.note // "") | tostring | if . == "" then "" else ": \(gsub("\n"; " ") | .[0:160])" end))
+' "$R" | relay
+echo "  results and frames: $OUT"
+jq -e '.state == "done"
+	and ([.spots[]?.tests[]?] | length > 0)
+	and all(.spots[]?.tests[]?; .status == "pass" or .status == "info")' "$R" >/dev/null
