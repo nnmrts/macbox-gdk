@@ -10,7 +10,7 @@ secs=${INTRO_SECONDS:-20}
 	i=0
 	while [ $i -lt $((secs / 3)) ]; do
 		sleep 3
-		press Enter 0.3
+		press Cross 0.3
 		i=$((i + 1))
 	done
 ) &

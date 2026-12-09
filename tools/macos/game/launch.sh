@@ -9,18 +9,22 @@ mkdir -p "$d/frames"
 : > "$d/keys"
 echo "$d" > "$GAME_OUT/current"
 cd "$ROOT"
-# Y at 16 s and A at 26 s get past the start screens.
+# Triangle at 16 s and Cross at 26 s get past the start screens.
 env MACBOX_KEYMAP=console MACBOX_DIAGNOSTICS=1 MACBOX_LOG=info MACBOX_PROMPTS=playstation \
-	MACBOX_WINDOW_MAX=1280x720 MACBOX_KEYS='16:Y:0.5,26:Enter:0.5' "$@" \
+	MACBOX_WINDOW_MAX=1280x720 MACBOX_KEYS='16:Triangle:0.5,26:Cross:0.5' "$@" \
 	MACBOX_KEYS_FILE="$d/keys" MACBOX_CAPTURE="$d/frames" \
 	tools/macos/run.sh > "$d/renderer.log" 2>&1 &
+# run.sh builds, then execs Wine: this pid is the game from start to end.
+# (Matching names raced: between the build and Wine, neither showed.)
+pid=$!
 t0=$(date +%s)
+gone=0
 while [ -z "$(window_rect)" ]; do
 	sleep 0.5
 	el=$(($(date +%s) - t0))
-	# run.sh may build first; the game only counts as gone once run.sh is.
-	if ! game_running && ! pgrep -f 'tools/macos/run.sh' >/dev/null; then
-		tail -5 "$d/renderer.log"
+	if kill -0 "$pid" 2>/dev/null || game_running; then gone=0; else gone=$((gone + 1)); fi
+	if [ $gone -ge 6 ]; then
+		tail -5 "$d/renderer.log" >&2
 		die "the game ended before its window came up (log: $d/renderer.log)"
 	fi
 	[ $el -gt 600 ] && die "no window after 600 s"

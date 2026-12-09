@@ -52,7 +52,9 @@ picture_rect() {
 	echo "$1,$(($2 + TITLE_BAR)),$3,$(($4 - TITLE_BAR))"
 }
 
-# press KEY [SECONDS]: holds a key in the running game (live keys file).
+# press BUTTON [SECONDS]: holds a PS5 pad button (Cross, Circle, Square,
+# Triangle, Options, Create, L1, R1, L3, R3, DpadUp...) in the running game
+# (live keys file).
 press() {
 	d=$(run_dir)
 	echo "$1" > "$d/keys"
@@ -133,25 +135,54 @@ for l in sys.stdin:
 print(" ".join("%.3f" % x for x in v[:6]))'
 }
 
-# set_cam X Y Z PITCH ROLL YAW FOV: a scripted camera there, rendered
-# (CREATE_CAMERA_WITH_PARAMS "DEFAULT_SCRIPTED_CAMERA", RENDER_SCRIPT_CAMS),
-# angles in radians; fails unless the rendered camera is then there.
+# set_cam X Y Z PITCH ROLL YAW FOV: a scripted camera there, rendered,
+# angles in radians; fails unless the rendered camera is then there. One
+# camera per run: created once (CREATE_CAMERA_WITH_PARAMS
+# "DEFAULT_SCRIPTED_CAMERA"), its handle kept in the run folder, then only
+# moved (SET_CAM_COORD, SET_CAM_ROT, SET_CAM_FOV) while DOES_CAM_EXIST says
+# it is still there; the title has room for a limited number of cameras.
 set_cam() {
 	cells=$(py -c '
 import sys, struct
 b = lambda x: struct.unpack("<I", struct.pack("<f", float(x)))[0]
 x, y, z, p, r, w, fov = sys.argv[1:8]
 print("0x%x 0x%x 0x%x 0x%x 0x%x" % (b(x) | b(y) << 32, b(z), b(p) | b(r) << 32, b(w), b(fov)))' "$@")
-	cmd "ncall 0xD81D29F467466460 0x19286a9 $cells 1 2\n" '^ret\|^error'
-	h=$(awk '/^ret/ {print $2}' "$(run_dir)/frames/cmd.out")
-	[ -n "$h" ] && [ "$h" != 0x0 ] || die "set_cam: no camera: $(tail -1 "$(run_dir)/frames/cmd.out")"
+	read -r xy z pr w fv <<CELLS
+$cells
+CELLS
+	hf=$(run_dir)/cam.handle
+	h=$(cat "$hf" 2>/dev/null)
+	if [ -n "$h" ]; then
+		cmd "ncall 0x89B028FBEAC52BA8 $h\n" '^ret\|^error'
+		v=$(awk '/^ret/ {print $2}' "$(run_dir)/frames/cmd.out")
+		[ "$(py -c 'import sys; print(int(sys.argv[1], 16) & 0xff if len(sys.argv) > 1 else 0)' $v)" = 1 ] || h=
+	fi
+	if [ -n "$h" ]; then
+		cmd "ncall 0x611B6219061182BE $h $xy $z 0\nncall 0xF52878E69C20597E $h $pr $w 2 0\nncall 0x77262BD6D89991A6 $h $fv\nncall 0x9EC7FF3778D6A435 $h 1\n" '^ret.*\n*' 30
+		sleep 0.3
+	else
+		cmd "ncall 0xD81D29F467466460 0x19286a9 $xy $z $pr $w $fv 1 2\n" '^ret\|^error'
+		h=$(awk '/^ret/ {print $2}' "$(run_dir)/frames/cmd.out")
+		[ -n "$h" ] && [ "$h" != 0x0 ] || die "set_cam: no camera: $(tail -1 "$(run_dir)/frames/cmd.out")"
+		h=$(py -c 'import sys; print(hex(int(sys.argv[1], 16) & 0xffffffff))' "$h")
+		# -1: no room for another camera (only a restart frees them).
+		[ "$h" != 0xffffffff ] || die "set_cam: the title made no camera (handle -1: out of cameras)"
+		echo "$h" > "$hf"
+	fi
 	cmd 'ncall 0x1B6BD1B0CCD7EE98 1 0 0 1 0 0\n' '^ret\|^error'
 	grep -q '^error' "$(run_dir)/frames/cmd.out" && die "set_cam: $(grep '^error' "$(run_dir)/frames/cmd.out")"
-	sleep 0.5
-	got=$(final_cam)
-	py -c '
+	# Right after a teleport the old camera can still be the one drawn for
+	# a few frames: read it back for up to 5 s.
+	tries=0
+	while :; do
+		sleep 0.5
+		got=$(final_cam)
+		py -c '
 import sys
 want = [float(v) for v in sys.argv[1:7]]; got = [float(v) for v in sys.argv[-1].split()]
-sys.exit(0 if all(abs(a - b) < 0.02 for a, b in zip(want, got)) else 1)' "$@" "$got" || die "set_cam: the rendered camera is at $got, not $*"
+sys.exit(0 if all(abs(a - b) < 0.02 for a, b in zip(want, got)) else 1)' "$@" "$got" && break
+		tries=$((tries + 1))
+		[ $tries -lt 10 ] || die "set_cam: the rendered camera is at $got, not $* (after 5 s)"
+	done
 	echo "camera at $got"
 }

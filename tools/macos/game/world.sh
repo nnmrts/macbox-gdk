@@ -30,6 +30,6 @@ while :; do
 	else
 		ok=0
 	fi
-	[ $((i % 3)) -eq 0 ] && press Enter 0.3
+	[ $((i % 3)) -eq 0 ] && press Cross 0.3
 done
 echo "in the world after ${el}s: $(grep '^pos' "$f/cmd.out")"

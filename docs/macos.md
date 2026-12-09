@@ -101,6 +101,10 @@ When no physical controller is connected, keyboard + mouse drive a virtual Xbox 
 - **Shoulders:** `Scroll Up` / `Q` (LB), `Scroll Down` / `E` (RB)
 - **Buttons:** `Space` / `Enter` (A), `Esc` / `Backspace` (B), `X` (X), `Y` (Y), `F` / `H` (LS / RS), `Tab` (Menu), `V` (View), Arrow keys (D-pad)
 
+## Game Test Suite
+
+`cargo xtask suite ui` serves a local page that drives the running game to fixed spots and measures known rendering bugs there; see [suite.md](suite.md).
+
 ## Running Tests Under Wine
 
 ```bash

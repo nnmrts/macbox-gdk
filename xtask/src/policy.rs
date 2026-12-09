@@ -10,7 +10,7 @@ const MAX_FILE_SIZE: usize = 512 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
-    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
+    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "html", "hlsl", "hlsli", "ps1", "cmd", "sh",
     // Source patches applied to the Wine MacBox runs on (tools/macos/patches).
     "patch",
     // Scripts that drive and analyze the game on macOS (tools/macos/game).

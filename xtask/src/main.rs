@@ -2,6 +2,7 @@
 
 mod gdk_slots;
 mod policy;
+mod suite;
 mod wide_stores;
 
 use std::path::{Path, PathBuf};
@@ -47,6 +48,11 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// The game test suite (macOS): `suite run`, `suite ui`, `suite list`.
+    Suite {
+        #[command(subcommand)]
+        cmd: suite::Cmd,
+    },
 }
 
 fn main() -> Result<()> {
@@ -56,6 +62,7 @@ fn main() -> Result<()> {
         Cmd::WideStores { image } => wide_stores::run(&image),
         Cmd::GdkSlots { header } => gdk_slots::run(&root, &header),
         Cmd::Game { args } => game(&root, &args),
+        Cmd::Suite { cmd } => suite::main(&root, cmd),
         Cmd::InstallHooks => {
             let status = Command::new("git")
                 .args(["config", "core.hooksPath", ".githooks"])

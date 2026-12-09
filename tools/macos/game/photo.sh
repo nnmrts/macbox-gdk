@@ -32,12 +32,12 @@ shot() {
 	f=$(game_shot) || exit 1
 }
 sleep 2
-# Tab opens the pause menu. Look a few times before pressing again: a second
-# Tab closes it.
+# Options opens the pause menu. Look a few times before pressing again: a second
+# Options closes it.
 i=0
 while :; do
 	i=$((i + 1))
-	press Tab 0.4
+	press Options 0.4
 	k=0
 	while [ $k -lt 3 ]; do
 		k=$((k + 1))
@@ -47,13 +47,13 @@ while :; do
 		set -- $m
 		[ "$1" -ge 20 ] && [ "$1" -le 50 ] && [ "$2" -lt 8 ] && break 2
 	done
-	[ $i -ge 3 ] && die "the pause menu never opened after $i Tab presses: its panel area has mean $1 and spread $2 (the panel: mean 20-50, spread under 8) on the $3 screenshot $f"
+	[ $i -ge 3 ] && die "the pause menu never opened after $i Options presses: its panel area has mean $1 and spread $2 (the panel: mean 20-50, spread under 8) on the $3 screenshot $f"
 done
 i=0
 while :; do
 	i=$((i + 1))
-	press X 0.4
-	# Look a few times before pressing again: X in photo mode restores
+	press Square 0.4
+	# Look a few times before pressing again: Square in photo mode restores
 	# its defaults.
 	k=0
 	while [ $k -lt 4 ]; do
@@ -62,15 +62,17 @@ while :; do
 		shot
 		m=$(measure hints "$f") || exit 1
 		set -- $m
-		[ "$1" -ge 500 ] && break 2
+		[ "$1" -ge 500 ] && shown=$1 && break 2
 	done
-	[ $i -ge 2 ] && die "photo mode never opened after $i X presses: $1 bright pixels where its button hints go (shown: about 1800, need 500) on the $2 screenshot $f"
+	[ $i -ge 2 ] && die "photo mode never opened after $i Square presses: $1 bright pixels where its button hints go (shown: about 1800, need 500) on the $2 screenshot $f"
 done
-# Y hides the UI. (No L3: it would reset the camera dock.sh placed.)
-press Y 0.4
+# Triangle hides the UI. (No L3: it would reset the camera dock.sh placed.)
+# Hidden: the hints' bright pixels fall to under a third of the count with
+# them shown (a bright sky there alone gives a few hundred).
+press Triangle 0.4
 sleep 1.5
 shot
 m=$(measure hints "$f") || exit 1
 set -- $m
-[ "$1" -lt 100 ] || die "photo mode's UI still shows after Y: $1 bright pixels where its button hints go (hidden: under 100) on the $2 screenshot $f"
+[ $(($1 * 3)) -lt "$shown" ] || die "photo mode's UI still shows after Triangle: $1 bright pixels where its button hints go (shown: $shown; hidden: under a third of that) on the $2 screenshot $f"
 echo "photo mode, UI hidden ($f)"

@@ -1,0 +1,279 @@
+# Spots the game test suite visits (`cargo xtask suite run`, or the web UI:
+# `cargo xtask suite ui`). Each spot: where to stand (tp x y z, heading as
+# the trainer's `heading` takes it), the clock and weather, the fixed camera
+# (x y z pitch roll yaw fov, radians), seconds to settle, and its tests.
+#
+# A test has a kind (below), enabled, an optional name, and limits on its
+# value: max / min (leave both out to only report it). Regions are fractions
+# of the picture: [x0, y0, x1, y1].
+#
+# Kinds:
+#   sanity            a picture (not black or flat), the frame summary's
+#                     gpu_errors / refused / dropped all 0; value: fps
+#                     (min_fps optional); and how much of the picture moves
+#                     beyond the noise (three clips of 30 frames, 3 s apart;
+#                     max_moving optional, percent)
+#   flicker           frames (20) 100 ms apart: mean frame-to-frame change in
+#                     the region over its brightness (still: ~0.01)
+#   spikes            frames (40) 100 ms apart: pixels per frame in the region
+#                     that jump for one frame and come back; heat map
+#   region_stability  a shot every `every` s for `seconds`: how far the
+#                     region's mean colour strays from its median (a surface
+#                     that comes and goes)
+#   vertical_bar      straight vertical edges through the region (a bar drawn
+#                     through the picture gives two, one per side)
+#   blue_cast         mean blue minus mean red in the region
+#   water_probe       the trainer's `water x y z` at each point: waves and a
+#                     height within [min_height, max_height]; value: failures
+#   misses            the trainer's `misses`: title-memory pages shaders read
+#                     as zeros over 5 s
+#   light_switch      brightness of the region in photo mode; out of it, the
+#                     place and camera again, `key` (a PS5 button name; Triangle), `wait` s
+#                     (3), the place and camera again, photo mode, brightness;
+#                     value: how much it changed (0-255), either way
+#   close_up          brightness of the region from the spot's camera, then of
+#                     `near_region` (whole picture) from `near_cam`, both in
+#                     photo mode; value: far minus close (0-255, positive:
+#                     darker up close)
+#
+# A test can give its own tp, heading, time and cam: it runs there instead
+# (any it leaves out are the spot's).
+
+# The noise baseline: three clips of 30 consecutive frames, 3 s apart, of a
+# calm surface in photo mode
+# (shaded parking-lot asphalt filling the picture, about 40 cm below the
+# camera). Its noise sigma (median frame-to-frame change / 0.6745) sets the
+# cut, 3 sigma, beyond which a pixel counts as moving in every sanity
+# check. Measured at the start of a run when asked (`--baseline`, the page's
+# "Reset noise baseline") or when there is none yet; kept in
+# $GAME_OUT/suite/baseline/.
+[baseline]
+tp = [-2001.798, -5349.030, 6.256]
+heading = 3.05
+time = [12, 0]
+weather = "sunny"
+cam = [-2021.3, -5335.1, 5.7, -1.50, 0.0, 0.62, 50.0]
+settle = 8
+
+[[spot]]
+id = "dock"
+name = "Dock: water and horizon trees"
+enabled = true
+tp = [-2356.133, -5510.714, 3.3]
+heading = 0.2
+time = [12, 0]
+weather = "sunny"
+cam = [-2355.77, -5512.79, 4.39, -0.05, 0.0, 0.14, 50.0]
+settle = 8
+
+[[spot.test]]
+id = "sanity"
+kind = "sanity"
+enabled = true
+min_fps = 10
+max_moving = 0.5
+
+[[spot.test]]
+id = "trees"
+kind = "spikes"
+enabled = true
+name = "Horizon trees: pixels that jump for one frame and come back"
+# The far shore's trees from the left edge to the bridge, left of the near
+# tree, ending just above the waterline (rows 170-172 of 360 there spike on
+# their own: a separate issue, 2026-12-09).
+region = [0.0, 0.36, 0.78, 0.465]
+frames = 40
+# 0.0 on 2026-12-09 with the far-tree fix; flicker puts hundreds of pixels a frame here.
+max = 0
+
+[[spot.test]]
+id = "waterline"
+kind = "spikes"
+enabled = true
+name = "Far waterline: pixels that jump for one frame and come back"
+# Where the far islands meet the water, below the horizon-trees box (rows
+# 167-174 of 360), left of the near tree.
+region = [0.0, 0.465, 0.78, 0.485]
+frames = 40
+# 0.8 on 2026-12-09 (20 pixels on rows 170-172, found by the trees test).
+max = 0
+
+[[spot.test]]
+id = "near-tree"
+kind = "spikes"
+enabled = true
+name = "Near tree (top right): pixels that jump for one frame and come back"
+region = [0.80, 0.0, 1.0, 0.45]
+frames = 40
+# 2026-12-09: one frame of 40 drew its foliage differently (348 pixels).
+max = 0
+
+[[spot.test]]
+id = "water-physics"
+kind = "water_probe"
+enabled = true
+name = "Physics water at four points in the bay"
+points = [[-2356.9, -5500.6, 0.0], [-2350.0, -5490.0, 0.0], [-2365.0, -5480.0, 0.0], [-2340.0, -5470.0, 0.0]]
+min_height = -2.0
+max_height = 2.0
+
+[[spot.test]]
+id = "water-visual"
+kind = "region_stability"
+enabled = true
+name = "Water surface: does it come and go over 30 s"
+region = [0.2, 0.62, 0.8, 0.95]
+seconds = 30
+every = 2.0
+# 2026-12-09: 0.2-0.3 in normal runs, 5.1 once on a fresh launch; water
+# coming and going moves the region's colour by tens.
+max = 0.5
+
+[[spot]]
+id = "store"
+name = "Store interior: lighting flicker"
+enabled = true
+tp = [-2001.798, -5349.030, 6.256]
+heading = 3.05
+time = [12, 0]
+weather = "sunny"
+cam = [-2000.055, -5351.472, 7.556, -0.45, 0.0, 0.62, 50.0]
+settle = 8
+
+[[spot.test]]
+id = "sanity"
+kind = "sanity"
+enabled = true
+min_fps = 10
+max_moving = 0.5
+
+[[spot.test]]
+id = "light-flicker"
+kind = "flicker"
+enabled = true
+name = "Lighting on the right side: frame-to-frame change / brightness"
+region = [0.5, 0.11, 1.0, 0.67]
+frames = 20
+max = 0.0103
+
+[[spot.test]]
+id = "misses"
+kind = "misses"
+enabled = true
+name = "Title-memory pages shaders read as zeros"
+max = 0
+
+[[spot]]
+id = "skybar"
+name = "Rooftop by the dock: blue bar in the sky"
+enabled = true
+tp = [-2349.184, -5528.003, 11.018]
+heading = 5.54
+time = [12, 0]
+weather = "sunny"
+cam = [-2350.816, -5528.742, 11.317, 0.121, 0.0, -1.371, 50.0]
+settle = 8
+
+[[spot.test]]
+id = "sanity"
+kind = "sanity"
+enabled = true
+min_fps = 10
+max_moving = 0.5
+
+[[spot.test]]
+id = "sky-bar"
+kind = "vertical_bar"
+enabled = true
+name = "Vertical bars in the sky"
+region = [0.0, 0.0, 1.0, 0.4]
+max = 0
+
+[[spot]]
+id = "interior"
+name = "House by the dock: indoor lighting and the light switch"
+enabled = false
+tp = [-2351.010, -5528.617, 6.998]
+heading = 2.25
+time = [12, 0]
+weather = "sunny"
+cam = [-2352.97, -5530.89, 8.3, -0.37, 0.0, -0.71, 50.0]
+settle = 8
+
+[[spot.test]]
+id = "sanity"
+kind = "sanity"
+enabled = true
+min_fps = 10
+max_moving = 0.5
+
+[[spot.test]]
+id = "light-flicker"
+kind = "flicker"
+enabled = true
+name = "Whole picture: frame-to-frame change / brightness"
+region = [0.0, 0.0, 1.0, 1.0]
+frames = 20
+
+[[spot.test]]
+id = "blue-cast"
+kind = "blue_cast"
+enabled = true
+name = "Blue cast (dark blue interiors under hardware RT)"
+region = [0.0, 0.0, 1.0, 1.0]
+max = 25
+
+[[spot.test]]
+id = "light"
+kind = "light_switch"
+enabled = true
+name = "Switching the light (Triangle) at midnight changes the room's brightness"
+# At the switch, a few metres from the spot, at midnight; the camera is the
+# user's gameplay camera there (2026-12-09 08:30), looking over the
+# shoulder into the room.
+tp = [-2350.440, -5524.934, 6.997]
+heading = 5.84
+time = [0, 0]
+cam = [-2350.955, -5526.131, 8.531, -0.672, 0.0, -0.718, 50.0]
+region = [0.0, 0.0, 1.0, 1.0]
+key = "Triangle"
+wait = 3.0
+# 2026-12-09: switching it changes nothing on screen (the bug: 0.6, the
+# frames' own spread). Midnight to noon here: 12.4 -> 84.5.
+min = 10
+
+[[spot]]
+id = "sidewalk"
+name = "Sidewalk by the store: darkens up close"
+enabled = true
+# The player stands by the store, about 20 m off, out of the picture.
+tp = [-2001.798, -5349.030, 6.256]
+heading = 3.05
+time = [12, 0]
+weather = "sunny"
+# Straight down on the sunlit concrete from z 7.0 (about 1 m up).
+cam = [-2021.3, -5355.1, 7.0, -1.50, 0.0, 0.62, 50.0]
+settle = 8
+
+[[spot.test]]
+id = "sanity"
+kind = "sanity"
+enabled = true
+min_fps = 10
+max_moving = 0.5
+
+[[spot.test]]
+id = "close-up"
+kind = "close_up"
+enabled = true
+name = "Same concrete from 80 cm closer: no darker"
+# The middle 30 % from z 7.0 is the patch the whole picture shows from z 6.2
+# (the top 8 % left out: the frame-rate overlay).
+region = [0.35, 0.35, 0.65, 0.65]
+near_cam = [-2021.3, -5355.1, 6.2, -1.50, 0.0, 0.62, 50.0]
+near_region = [0.0, 0.08, 1.0, 1.0]
+# 2026-12-09: 201.0 far, 84.6 close (the bug: 116.4; 84.0 at z 6.4, 149.7
+# at z 6.0). Healthy: about 0; the far shot's middle 20-50 % alone spans
+# 198.3-202.0. A fresh launch measured 10.1 (169.2 far, 159.1 close), a
+# long session 99; 25 lets the fresh-launch value pass (user, 2026-12-09).
+max = 25

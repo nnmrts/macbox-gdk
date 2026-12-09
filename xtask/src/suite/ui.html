@@ -1,0 +1,447 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Game test suite</title>
+<style>
+:root {
+	--bg: #f6f6f3;
+	--panel: #ffffff;
+	--line: #e2e1dc;
+	--text: #22231f;
+	--muted: #6d6e68;
+	--accent: #2f5d8a;
+	--pass: #2e7d4f;
+	--pass-bg: #e3f1e8;
+	--fail: #b3362b;
+	--fail-bg: #f7e1de;
+	--info: #3d6286;
+	--info-bg: #e2ebf4;
+	--error: #8a5a00;
+	--error-bg: #f6ecd6;
+	--pending: #8b8c86;
+	--pending-bg: #eeeeea;
+}
+@media (prefers-color-scheme: dark) {
+	:root {
+		--bg: #1b1c1a;
+		--panel: #242522;
+		--line: #363733;
+		--text: #e6e6e1;
+		--muted: #9a9b94;
+		--accent: #8db4dc;
+		--pass: #7cc49a;
+		--pass-bg: #23382b;
+		--fail: #ee8b80;
+		--fail-bg: #43231f;
+		--info: #9dbbdb;
+		--info-bg: #22303e;
+		--error: #e3b75e;
+		--error-bg: #3c311b;
+		--pending: #9a9b94;
+		--pending-bg: #2e2f2b;
+	}
+}
+* { box-sizing: border-box; }
+body {
+	margin: 0;
+	background: var(--bg);
+	color: var(--text);
+	font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+}
+.layout {
+	display: grid;
+	grid-template-columns: 320px minmax(0, 1fr) 260px;
+	height: 100vh;
+}
+aside, main { overflow-y: auto; padding: 18px; }
+aside.left { border-right: 1px solid var(--line); }
+aside.right { border-left: 1px solid var(--line); }
+h1 { font-size: 17px; margin: 0 0 14px; font-weight: 600; }
+h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 18px 0 8px; font-weight: 600; }
+h3 { font-size: 15px; margin: 0; font-weight: 600; }
+.spot { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; }
+.spot.off .tests { opacity: .45; }
+.spot > label { font-weight: 600; display: flex; gap: 8px; align-items: baseline; }
+.spot .sid { color: var(--muted); font-weight: 400; font-size: 12px; }
+.tests { margin: 6px 0 0 22px; }
+.tests label { display: flex; gap: 8px; align-items: baseline; padding: 2px 0; }
+.tests .tname { flex: 1; }
+.lim { color: var(--muted); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.options label { display: flex; gap: 8px; align-items: baseline; padding: 3px 0; }
+.options input[type=text] { width: 100%; margin-top: 4px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--text); font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
+.buttons { display: flex; gap: 8px; margin-top: 14px; }
+button { font: inherit; padding: 7px 16px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--text); cursor: pointer; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+@media (prefers-color-scheme: dark) { button.primary { color: #10151b; } }
+button:disabled { opacity: .45; cursor: default; }
+.msg { margin-top: 10px; font-size: 13px; color: var(--fail); min-height: 1.2em; }
+.badge { display: inline-block; min-width: 52px; text-align: center; padding: 1px 8px; border-radius: 10px; font-size: 12px; font-weight: 600; }
+.b-pass { color: var(--pass); background: var(--pass-bg); }
+.b-fail { color: var(--fail); background: var(--fail-bg); }
+.b-info { color: var(--info); background: var(--info-bg); }
+.b-error, .b-interrupted, .b-stopped { color: var(--error); background: var(--error-bg); }
+.b-running, .b-starting { color: var(--accent); background: var(--info-bg); }
+.b-done { color: var(--pass); background: var(--pass-bg); }
+.b-pending, .b-unknown, .b-not-run { color: var(--pending); background: var(--pending-bg); }
+.runhead { display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; margin-bottom: 4px; }
+.meta { color: var(--muted); font-size: 13px; }
+.counts span { margin-right: 10px; font-variant-numeric: tabular-nums; }
+.runerror { color: var(--fail); margin: 6px 0; }
+pre.log { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; max-height: 220px; overflow: auto; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; margin: 10px 0 16px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin-bottom: 14px; }
+.card .chead { display: flex; gap: 10px; align-items: baseline; margin-bottom: 8px; }
+.trow { display: grid; grid-template-columns: 70px minmax(0, 1fr) 150px; gap: 10px; padding: 10px 0; border-top: 1px solid var(--line); }
+.trow .tn { font-weight: 500; }
+.trow .kind { color: var(--muted); font-size: 12px; margin-left: 6px; }
+.trow .val { font-variant-numeric: tabular-nums; margin-top: 2px; }
+.trow .note { color: var(--muted); font-size: 13px; margin-top: 2px; word-break: break-word; }
+.thumbs { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.thumbs img { height: 72px; border-radius: 4px; border: 1px solid var(--line); cursor: zoom-in; background: var(--pending-bg); }
+.trend { font-size: 11px; color: var(--muted); }
+.trend svg { display: block; }
+.runs { list-style: none; margin: 0; padding: 0; }
+.runs li { padding: 8px 10px; border-radius: 6px; cursor: pointer; border: 1px solid transparent; margin-bottom: 4px; }
+.runs li:hover { background: var(--panel); }
+.runs li.sel { background: var(--panel); border-color: var(--line); }
+.runs .rid { font-variant-numeric: tabular-nums; font-size: 13px; }
+.runs .rc { font-size: 12px; color: var(--muted); margin-top: 2px; }
+.empty { color: var(--muted); padding: 30px 0; }
+#lightbox { position: fixed; inset: 0; background: rgba(0, 0, 0, .82); display: none; align-items: center; justify-content: center; cursor: zoom-out; z-index: 10; flex-direction: column; gap: 8px; }
+#lightbox.open { display: flex; }
+#lightbox img { max-width: 94vw; max-height: 88vh; image-rendering: auto; }
+#lightbox div { color: #ddd; font-size: 12px; font-family: ui-monospace, Menlo, monospace; }
+</style>
+</head>
+<body>
+<div class="layout">
+	<aside class="left">
+		<h1>Game test suite</h1>
+		<h2>Spots and tests</h2>
+		<div id="spots"><div class="empty">Loading…</div></div>
+		<h2>Options</h2>
+		<div class="options">
+			<label><input type="checkbox" id="opt-launch"> Fresh launch first</label>
+			<label><input type="checkbox" id="opt-stop"> Stop the game afterwards</label>
+			<label title="30 frames of a calm surface first; sets the cut for the motion measure. Also measured when there is none yet."><input type="checkbox" id="opt-baseline"> Reset noise baseline</label>
+			<label style="display:block">Extra environment for the launch
+				<input type="text" id="opt-env" placeholder="VAR=value VAR2=value" spellcheck="false">
+			</label>
+		</div>
+		<div class="buttons">
+			<button class="primary" id="run">Run</button>
+			<button id="stop" disabled>Stop</button>
+		</div>
+		<div class="msg" id="msg"></div>
+	</aside>
+	<main id="main"><div class="empty">No run selected.</div></main>
+	<aside class="right">
+		<h2 style="margin-top:0">Runs</h2>
+		<ul class="runs" id="runs"></ul>
+	</aside>
+</div>
+<div id="lightbox"></div>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const STATUSES = ["pass", "fail", "info", "error"];
+
+let config = {spots: []};
+let selection = {spots: [], tests: [], launch: false, stop: false, env: ""};
+let runs = [];
+let status = {active: false, id: null};
+let shown = null;      // id of the run in the main pane
+let follow = true;     // show the active run when one starts
+let lastRender = "";
+
+async function api(path, body) {
+	const opts = body === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)};
+	const r = await fetch(path, opts);
+	const v = await r.json().catch(() => ({}));
+	if (!r.ok) throw new Error(v.error || r.statusText);
+	return v;
+}
+
+function limitsText(min, max) {
+	const has = (v) => v !== null && v !== undefined;
+	if (has(min) && has(max)) return `${min} – ${max}`;
+	if (has(max)) return `≤ ${max}`;
+	if (has(min)) return `≥ ${min}`;
+	return "";
+}
+
+function fmt(v) {
+	if (v === null || v === undefined) return "–";
+	if (typeof v === "number") return Number.isInteger(v) ? String(v) : String(Math.round(v * 10000) / 10000);
+	return String(v);
+}
+
+// Left pane ---------------------------------------------------------------
+
+function renderSpots() {
+	const sp = new Set(selection.spots), ts = new Set(selection.tests);
+	$("spots").innerHTML = config.spots.map((s) => `
+		<div class="spot ${sp.has(s.id) ? "" : "off"}">
+			<label><input type="checkbox" data-spot="${esc(s.id)}" ${sp.has(s.id) ? "checked" : ""}>
+				<span>${esc(s.name)} <span class="sid">${esc(s.id)}${s.enabled ? "" : " · off in spots.toml"}</span></span></label>
+			<div class="tests">${s.test.map((t) => {
+				const key = `${s.id}:${t.id}`;
+				const lim = [limitsText(t.min ?? t.min_fps, t.max), t.max_moving != null ? `moving ≤ ${t.max_moving}%` : ""].filter(Boolean).join(", ");
+				return `<label title="${esc(t.kind)}"><input type="checkbox" data-test="${esc(key)}" ${ts.has(key) ? "checked" : ""}>
+					<span class="tname">${esc(t.name || t.id)}${t.enabled ? "" : ' <span class="sid">(off in spots.toml)</span>'}</span>
+					<span class="lim">${lim ? esc(lim) : "report only"}</span></label>`;
+			}).join("")}</div>
+		</div>`).join("") || '<div class="empty">No spots in spots.toml.</div>';
+	$("opt-launch").checked = !!selection.launch;
+	$("opt-stop").checked = !!selection.stop;
+	$("opt-env").value = selection.env || "";
+}
+
+let saveTimer = null;
+function readSelection() {
+	selection = {
+		spots: [...document.querySelectorAll("[data-spot]:checked")].map((e) => e.dataset.spot),
+		tests: [...document.querySelectorAll("[data-test]:checked")].map((e) => e.dataset.test),
+		launch: $("opt-launch").checked,
+		stop: $("opt-stop").checked,
+		env: $("opt-env").value.trim(),
+	};
+	document.querySelectorAll("[data-spot]").forEach((e) => e.closest(".spot").classList.toggle("off", !e.checked));
+	clearTimeout(saveTimer);
+	saveTimer = setTimeout(() => api("/api/selection", selection).catch((e) => say(`Could not save the selection: ${e.message}`)), 300);
+}
+
+function say(text) { $("msg").textContent = text || ""; }
+
+async function startRun() {
+	readSelection();
+	const spots = new Set(selection.spots);
+	const tests = selection.tests.filter((k) => spots.has(k.split(":")[0]));
+	try {
+		const r = await api("/api/run", {spots: selection.spots, tests, launch: selection.launch, stop: selection.stop, baseline: $("opt-baseline").checked, env: selection.env});
+		say("");
+		$("opt-baseline").checked = false;
+		shown = r.id;
+		follow = true;
+		await poll();
+	} catch (e) {
+		say(e.message);
+	}
+}
+
+async function stopRun() {
+	try {
+		await api("/api/stop", {});
+		say("");
+		await poll();
+	} catch (e) {
+		say(e.message);
+	}
+}
+
+// History and trends ------------------------------------------------------
+
+function renderRuns() {
+	$("runs").innerHTML = runs.map((r) => {
+		const c = r.counts || {};
+		const counts = STATUSES.filter((k) => c[k]).map((k) => `${c[k]} ${k}`).join(" · ") || "no results";
+		return `<li data-run="${esc(r.id)}" class="${r.id === shown ? "sel" : ""}">
+			<div class="rid"><span class="badge b-${esc(r.state)}">${esc(r.state)}</span> ${esc(r.started || r.id)}</div>
+			<div class="rc">${esc(counts)}</div></li>`;
+	}).join("") || '<li class="empty" style="cursor:default">No runs yet.</li>';
+}
+
+// The last ten values of one test, oldest first, up to and including `upTo`.
+function history(key, upTo) {
+	const i = runs.findIndex((r) => r.id === upTo);
+	const from = i < 0 ? runs : runs.slice(i);
+	return from.filter((r) => r.tests && r.tests[key]).slice(0, 10).reverse()
+		.map((r) => ({id: r.id, value: r.tests[key].value, status: r.tests[key].status}));
+}
+
+function trend(key, upTo, limits) {
+	const h = history(key, upTo);
+	if (h.length < 2) return '<div class="trend">no history yet</div>';
+	const nums = h.map((p) => typeof p.value === "number" ? p.value : null);
+	const vals = nums.filter((v) => v !== null);
+	const lims = [limits.min, limits.max].filter((v) => typeof v === "number");
+	const all = vals.concat(lims);
+	if (!all.length) return '<div class="trend">no values</div>';
+	let lo = Math.min(...all), hi = Math.max(...all);
+	if (hi === lo) { hi += 1; lo -= 1; }
+	const W = 140, H = 34, pad = 4;
+	const x = (i) => pad + i * (W - 2 * pad) / Math.max(1, h.length - 1);
+	const y = (v) => H - pad - (v - lo) * (H - 2 * pad) / (hi - lo);
+	const color = (s) => `var(--${STATUSES.includes(s) ? s : "pending"})`;
+	let svg = `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">`;
+	for (const l of lims) svg += `<line x1="0" x2="${W}" y1="${y(l)}" y2="${y(l)}" stroke="var(--fail)" stroke-opacity=".5" stroke-dasharray="3 3"/>`;
+	const pts = nums.map((v, i) => v === null ? null : `${x(i)},${y(v)}`).filter(Boolean);
+	if (pts.length > 1) svg += `<polyline points="${pts.join(" ")}" fill="none" stroke="var(--muted)" stroke-opacity=".5"/>`;
+	h.forEach((p, i) => {
+		const v = nums[i];
+		const cy = v === null ? H - pad : y(v);
+		svg += `<circle cx="${x(i)}" cy="${cy}" r="${p.id === upTo ? 3.5 : 2.5}" fill="${color(p.status)}"><title>${esc(p.id)}: ${esc(fmt(p.value))} (${esc(p.status)})</title></circle>`;
+	});
+	svg += "</svg>";
+	const range = vals.length ? `${fmt(Math.min(...vals))} – ${fmt(Math.max(...vals))}` : "";
+	return `<div class="trend">${svg}last ${h.length}: ${esc(range)}</div>`;
+}
+
+// Main pane ---------------------------------------------------------------
+
+// A test's row: its result `t`, or the planned test `pt` not run yet
+// (`waiting`: "pending" or "not run").
+function testRow(runId, spotId, t, pt, waiting) {
+	const badge = t ? (t.status || "error") : waiting;
+	const name = t ? t.name : (pt.name || pt.id);
+	const kind = t ? t.kind : pt.kind;
+	const limits = t ? (t.limits || {}) : {min: pt.min ?? pt.min_fps, max: pt.max};
+	const lt = limitsText(limits.min, limits.max);
+	const thumbs = t && Array.isArray(t.frames) ? t.frames.map((f) => {
+		const src = `/files/${encodeURIComponent(runId)}/${f.split("/").map(encodeURIComponent).join("/")}`;
+		return `<img src="${esc(src)}" alt="${esc(f)}" title="${esc(f)}" loading="lazy" data-big="${esc(src)}">`;
+	}).join("") : "";
+	const key = `${spotId}:${t ? t.id : pt.id}`;
+	return `<div class="trow">
+		<div><span class="badge b-${esc(badge.replace(" ", "-"))}">${esc(badge)}</span></div>
+		<div>
+			<div><span class="tn">${esc(name)}</span><span class="kind">${esc(kind)}</span></div>
+			${t ? `<div class="val">value <b>${esc(fmt(t.value))}</b>${lt ? ` <span class="lim">limits ${esc(lt)}</span>` : ' <span class="lim">report only</span>'}</div>` : (lt ? `<div class="val"><span class="lim">limits ${esc(lt)}</span></div>` : "")}
+			${t && t.note ? `<div class="note">${esc(t.note)}</div>` : ""}
+			${thumbs ? `<div class="thumbs">${thumbs}</div>` : ""}
+		</div>
+		<div>${t ? trend(key, runId, limits) : ""}</div>
+	</div>`;
+}
+
+function renderRun(r) {
+	const counts = {pass: 0, fail: 0, info: 0, error: 0};
+	for (const s of r.spots || []) for (const t of s.tests || []) counts[t.status] = (counts[t.status] || 0) + 1;
+	const byId = new Map((r.spots || []).map((s) => [s.id, s]));
+	const plan = Array.isArray(r.plan) && r.plan.length ? r.plan : (r.spots || []).map((s) => ({id: s.id, name: s.name, test: []}));
+	const cards = plan.map((p) => {
+		const s = byId.get(p.id);
+		const sstate = s ? s.state : (r.active ? "pending" : "not run");
+		const done = new Map(((s && s.tests) || []).map((t) => [t.id, t]));
+		const planned = (p.test || []).filter((t) => t.enabled);
+		const ids = planned.map((t) => t.id);
+		for (const t of done.keys()) if (!ids.includes(t)) ids.push(t);
+		const rows = ids.map((id) => {
+			const t = done.get(id);
+			if (t) return testRow(r.id, p.id, t, null, null);
+			return testRow(r.id, p.id, null, planned.find((x) => x.id === id), r.active ? "pending" : "not run");
+		}).join("");
+		return `<div class="card">
+			<div class="chead"><h3>${esc(p.name || p.id)}</h3><span class="sid">${esc(p.id)}</span><span class="badge b-${esc(sstate.replace(" ", "-"))}">${esc(sstate)}</span></div>
+			${s && s.error ? `<div class="runerror">${esc(s.error)}</div>` : ""}
+			${rows || '<div class="meta">No tests.</div>'}
+		</div>`;
+	}).join("");
+	const meta = [r.started && `started ${r.started}`, r.finished && `finished ${r.finished}`, r.launch ? "fresh launch" : "running game", r.env && `env ${r.env}`, r.baseline && `noise sigma ${r.baseline.noise_sigma}, cut ${r.baseline.cut} (${r.baseline.measured})`].filter(Boolean).join(" · ");
+	return `<div class="runhead"><h3>Run ${esc(r.id)}</h3><span class="badge b-${esc(r.state)}">${esc(r.state)}</span></div>
+		<div class="meta">${esc(meta)}</div>
+		<div class="meta counts">${STATUSES.map((k) => `<span>${counts[k] || 0} ${k}</span>`).join("")}</div>
+		${r.error ? `<div class="runerror">${esc(r.error)}</div>` : ""}
+		<pre class="log" id="log"></pre>
+		${cards || '<div class="empty">No spots yet.</div>'}`;
+}
+
+async function showRun(id) {
+	if (!id) {
+		$("main").innerHTML = '<div class="empty">No run selected.</div>';
+		lastRender = "";
+		return;
+	}
+	let r;
+	try {
+		r = await api(`/api/runs/${encodeURIComponent(id)}`);
+	} catch (e) {
+		$("main").innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+		lastRender = "";
+		return;
+	}
+	const {log, ...rest} = r;
+	const key = JSON.stringify(rest) + "|" + runs.length;
+	if (key !== lastRender) {
+		$("main").innerHTML = renderRun(r);
+		lastRender = key;
+	}
+	const pre = $("log");
+	if (pre && pre.textContent !== log) {
+		const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 8;
+		pre.textContent = log || "(no progress yet)";
+		if (atEnd) pre.scrollTop = pre.scrollHeight;
+	}
+}
+
+// Polling -----------------------------------------------------------------
+
+let timer = null;
+let wasActive = false;
+let version = null;
+async function poll() {
+	clearTimeout(timer);
+	try {
+		status = await api("/api/status");
+		// Reload when the server, this page or spots.toml changed.
+		if (version === null) version = status.version;
+		else if (status.version !== version) return location.reload();
+		const ended = wasActive && !status.active;
+		if (status.active && follow) shown = status.id;
+		if (status.active || ended || !runs.length) {
+			runs = await api("/api/runs");
+			renderRuns();
+		}
+		if (!shown && runs.length) shown = runs[0].id;
+		if (status.active || ended || !lastRender) await showRun(shown);
+		wasActive = status.active;
+	} catch (e) {
+		say(`Server unreachable: ${e.message}`);
+	}
+	$("run").disabled = !!status.active;
+	$("stop").disabled = !status.active;
+	timer = setTimeout(poll, status.active ? 1000 : 2000);
+}
+
+// Wiring ------------------------------------------------------------------
+
+document.addEventListener("change", (e) => {
+	if (e.target.closest(".left")) readSelection();
+});
+$("opt-env").addEventListener("input", readSelection);
+$("run").addEventListener("click", startRun);
+$("stop").addEventListener("click", stopRun);
+$("runs").addEventListener("click", (e) => {
+	const li = e.target.closest("[data-run]");
+	if (!li) return;
+	shown = li.dataset.run;
+	follow = shown === status.id;
+	lastRender = "";
+	renderRuns();
+	showRun(shown);
+});
+$("main").addEventListener("click", (e) => {
+	const img = e.target.closest("img[data-big]");
+	if (!img) return;
+	const lb = $("lightbox");
+	lb.innerHTML = `<img src="${esc(img.dataset.big)}" alt="${esc(img.alt)}"><div>${esc(img.alt)}</div>`;
+	lb.classList.add("open");
+});
+$("lightbox").addEventListener("click", () => $("lightbox").classList.remove("open"));
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") $("lightbox").classList.remove("open"); });
+
+(async function init() {
+	try {
+		[config, selection] = await Promise.all([api("/api/config"), api("/api/selection")]);
+		selection = Object.assign({spots: [], tests: [], launch: false, stop: false, env: ""}, selection);
+		renderSpots();
+	} catch (e) {
+		$("spots").innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+	}
+	await poll();
+})();
+</script>
+</body>
+</html>
