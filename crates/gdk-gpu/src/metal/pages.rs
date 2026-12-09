@@ -198,6 +198,8 @@ struct Owners {
     windows: std::collections::BTreeSet<u64>,
     /// Title buffers named, by (start, length).
     named: std::collections::BTreeSet<(u64, u64)>,
+    /// Single pages named because shaders missed them (`MACBOX_NAME_MISSED`).
+    missed_named: std::collections::BTreeSet<u64>,
     /// Wraps by id, and the ids free (FIFO so a freshly unmapped id is not
     /// reused immediately).
     ids: Vec<Option<Named>>,
@@ -233,6 +235,7 @@ static OWNERS: Mutex<Owners> = Mutex::new(Owners {
     blocks: Vec::new(),
     windows: std::collections::BTreeSet::new(),
     named: std::collections::BTreeSet::new(),
+    missed_named: std::collections::BTreeSet::new(),
     ids: Vec::new(),
     free: std::collections::VecDeque::new(),
     tables: Vec::new(),
@@ -568,6 +571,7 @@ pub(crate) fn drain_bitmap() -> u64 {
     // 64 KiB aligned; `AtomicU64` shares the layout of `u64`.
     let words = unsafe { std::slice::from_raw_parts(b.at.cast::<AtomicU64>(), total_words) };
     let mut marked = 0u64;
+    let mut missed: Vec<u64> = Vec::new();
     for blk in 1..=n_blocks {
         let region = u64::from(BLOCK_REGION[blk].load(Ordering::Acquire)) << 28;
         let base_word = blk * WORDS_PER_BLOCK;
@@ -588,6 +592,11 @@ pub(crate) fn drain_bitmap() -> u64 {
                 let from = (region | ((page as u64) << 16)) as usize;
                 let to = from + (1 << 16);
                 marked += 1;
+                // Reads mark only misses, writes every page: a marked page
+                // no buffer or window covers was missed.
+                if !is_page_covered(from as u64) {
+                    missed.push(from as u64);
+                }
                 match run {
                     Some((r_from, r_to)) if r_to == from => run = Some((r_from, to)),
                     Some((r_from, r_to)) => {
@@ -605,7 +614,97 @@ pub(crate) fn drain_bitmap() -> u64 {
     if done != 0 {
         LAST_DRAINED_SERIAL.store(done, Ordering::Release);
     }
+    if !missed.is_empty() {
+        {
+            let mut m = MISSES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &page in &missed {
+                if m.len() < 1 << 16 || m.contains_key(&page) {
+                    *m.entry(page).or_insert(0) += 1;
+                }
+            }
+        }
+        // `MACBOX_NAME_MISSED=1`: a missed page a wrap holds is named from
+        // then on, that 64 KiB page alone (not the buffer holding it or a
+        // window), as if a view had covered it.
+        static NAME_MISSED: OnceLock<bool> = OnceLock::new();
+        if *NAME_MISSED.get_or_init(|| std::env::var("MACBOX_NAME_MISSED").is_ok_and(|v| v == "1")) {
+            let mut o = owners();
+            for page in missed {
+                let held = {
+                    let p = page >> PAGE_SHIFT;
+                    let block = o.level1.get((p >> 12) as usize).copied().unwrap_or(0);
+                    block != 0 && o.owner(block as usize * BLOCK + (p as usize & (BLOCK - 1))) != 0
+                };
+                if held && o.missed_named.insert(page) {
+                    o.cover(page, 1 << PAGE_SHIFT, 1);
+                    tracing::info!(page = format_args!("{page:#x}"), "MACBOX_NAME_MISSED: named a page shaders missed");
+                }
+            }
+        }
+    }
     marked
+}
+
+/// Pages shaders reached that no buffer or window covers (reads gave 0,
+/// writes were dropped), with how many drains saw each marked.
+static MISSES: Mutex<std::collections::BTreeMap<u64, u64>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// A report of the missed pages ([`MISSES`]) and of the 256 MiB regions
+/// with no block shaders reached (block 0's bits, which the drain leaves),
+/// for the trainer's `misses`; `reset` clears both after reporting.
+pub(crate) fn misses_report(reset: bool) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    let pages: Vec<(u64, u64)> = {
+        let mut m = MISSES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let v = m.iter().map(|(&a, &n)| (a, n)).collect();
+        if reset {
+            m.clear();
+        }
+        v
+    };
+    let o = owners();
+    // Group runs of adjacent pages.
+    let mut runs: Vec<(u64, u64, u64, bool)> = Vec::new();
+    for &(a, n) in &pages {
+        let held = {
+            let page = a >> PAGE_SHIFT;
+            let block = o.level1.get((page >> 12) as usize).copied().unwrap_or(0);
+            block != 0 && o.owner(block as usize * BLOCK + (page as usize & (BLOCK - 1))) != 0
+        };
+        match runs.last_mut() {
+            Some((start, end, cnt, h)) if *end == a && *h == held => {
+                *end = a + (1 << PAGE_SHIFT);
+                *cnt = (*cnt).max(n);
+            }
+            _ => runs.push((a, a + (1 << PAGE_SHIFT), n, held)),
+        }
+    }
+    drop(o);
+    let _ = writeln!(s, "missed pages {} in {} runs (held: a wrap has the memory, nothing named it)", pages.len(), runs.len());
+    let mut sorted = runs.clone();
+    sorted.sort_by_key(|r| std::cmp::Reverse(r.2));
+    for (start, end, cnt, held) in sorted.iter().take(40) {
+        let _ = writeln!(s, "  {start:#x}+{:#x} drains {cnt} {}", end - start, if *held { "held" } else { "no wrap" });
+    }
+    if let Some(Some(b)) = BITMAP_BUF.get() {
+        // SAFETY: as in `drain_bitmap`: block 0's words lead the bitmap.
+        let words = unsafe { std::slice::from_raw_parts(b.at.cast::<AtomicU64>(), BLOCK / 64) };
+        let mut regions = Vec::new();
+        for (w, slot) in words.iter().enumerate() {
+            let mut bits = if reset { slot.swap(0, Ordering::AcqRel) } else { slot.load(Ordering::Acquire) };
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as u64;
+                bits &= bits - 1;
+                regions.push(((w as u64) * 64 + bit) << 28);
+            }
+        }
+        let _ = writeln!(s, "regions with no block reached: {}", regions.len());
+        for r in regions.iter().take(40) {
+            let _ = writeln!(s, "  {r:#x}");
+        }
+    }
+    s
 }
 
 /// The view writes every shader with view marks takes (`gdk_shader::emit`,

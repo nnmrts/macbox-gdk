@@ -2251,6 +2251,7 @@ fn trainer_run(line: &str) -> String {
             let len = w.get(2).and_then(|s| s.parse().ok()).unwrap_or(4);
             trainer_watchw(addr as usize, len, f(3).unwrap_or(5.0))
         }
+        Some("misses") => crate::metal::pages::misses_report(w.get(1) == Some(&"reset")),
         Some("peek") => {
             let Some(addr) = w.get(1).and_then(|s| trainer_num(s)) else { return "usage: peek addr [n]\n".into() };
             let n = w.get(2).and_then(|s| s.parse::<usize>().ok()).unwrap_or(16).min(1024);
