@@ -4,7 +4,8 @@
 //! compares a run with the baseline of accepted main runs. `suite ui` serves a
 //! local page to choose spots and tests, start runs and read their results.
 //! `suite share` and `suite rigs` share a run's summary line with the
-//! Sommelier hub and gather the shared lines into a table of Macs.
+//! Sommelier hub and gather the shared lines into a table of Macs; `suite
+//! audit` spot-checks shared lines against the owner's own runs.
 
 pub mod config;
 mod checks;
@@ -84,6 +85,10 @@ pub enum Cmd {
         /// Only print the line.
         #[arg(long)]
         dry_run: bool,
+        /// Share a run made from a tree with uncommitted changes (the line
+        /// says dirty).
+        #[arg(long)]
+        allow_dirty: bool,
     },
     /// Print a Markdown table of the shared lines: fps per chip and spot.
     Rigs {
@@ -91,6 +96,21 @@ pub enum Cmd {
         /// `sommelier log --topic rigs --json`.
         #[arg(long)]
         from: Option<PathBuf>,
+    },
+    /// Check randomly chosen shared lines against your own runs at the same
+    /// commit and suite version: pass or fail per test, not fps. Fails when
+    /// any line differs.
+    Audit {
+        /// Read the lines from this file (`-`: stdin) instead of
+        /// `sommelier log --topic rigs --json`.
+        #[arg(long)]
+        from: Option<PathBuf>,
+        /// How many lines to check.
+        #[arg(long, default_value_t = 3)]
+        sample: usize,
+        /// The sample's seed (default: from the clock; printed either way).
+        #[arg(long)]
+        seed: Option<u64>,
     },
 }
 
@@ -104,8 +124,9 @@ pub fn main(root: &Path, cmd: Cmd) -> Result<()> {
         Cmd::Ratchet { cmd } => ratchet::main(root, cmd),
         Cmd::Override { file, base } => ratchet::override_main(root, &file, &base),
         Cmd::Ui { port } => ui::serve(root, port),
-        Cmd::Share { run, dry_run } => rigs::share(run, dry_run),
+        Cmd::Share { run, dry_run, allow_dirty } => rigs::share(run, dry_run, allow_dirty),
         Cmd::Rigs { from } => rigs::rigs(from),
+        Cmd::Audit { from, sample, seed } => rigs::audit(root, from, sample, seed),
         Cmd::State => {
             println!("{}", game::Game::new(root).state()?);
             Ok(())

@@ -40,9 +40,25 @@ The pieces:
 	- "Reset noise baseline". This box is never saved and unticks itself once a run starts.
 - `cargo xtask suite list`: the spots and tests with their enabled flags and limits. It only reads the config.
 - `cargo xtask suite state`: prints the running game's state (see below).
-- `cargo xtask suite share [--run DIR] [--dry-run]`: builds one line from a run (default: the newest folder under `$GAME_OUT/suite` with a `results.json`) and sends it to the Sommelier hub with `sommelier send CHAT "<line>" --topic rigs`. The line holds the chip, RAM, macOS, window size, short commit, suite version, each spot's sanity fps and the passes (`info` tests are not counted). `--dry-run` only prints it.
+- `cargo xtask suite share [--run DIR] [--dry-run] [--allow-dirty]`: builds one line from a run (default: the newest folder under `$GAME_OUT/suite` with a `results.json`) and sends it to the Sommelier hub with `sommelier send CHAT "<line>" --topic rigs`. `--dry-run` only prints it. The line holds:
+	- the chip, RAM, macOS and window size;
+	- the commit: all 40 digits when the line fits in 400 characters, else 12;
+	- the suite version (16 digits);
+	- each spot's sanity fps;
+	- `tests`: per spot, one character per test that spot has in `spots.toml`, in its order: `p` pass, `f` fail, `e` error, `i` info, `-` not run (from the run's `spots.json`). The suite version fixes which test each position is;
+	- the passes (`info` tests are not counted).
+
+	Spots that do not fit are dropped from the end of the fps and tests lists, counted as `+N more`. A run without a commit is refused, and so is a run from a tree with uncommitted changes unless `--allow-dirty` (the line then says `dirty`).
 	- It needs the `sommelier` client on PATH, `SOMMELIER_URL` and `SOMMELIER_TOKEN_FILE` (see [sommelier.md](sommelier.md)). Without them it prints the line, says what is missing and exits non-zero.
-- `cargo xtask suite rigs [--from FILE]`: prints a Markdown table of the shared lines, read from `sommelier log --topic rigs --json` or from a file (`-`: stdin). One row per chip and commit (the newest line), one column per spot's fps.
+- `cargo xtask suite rigs [--from FILE]`: prints a Markdown table of the shared lines, read from `sommelier log --topic rigs --json` or from a file (`-`: stdin). One row per chip, commit and suite version (the newest line), one column per spot's fps.
+- `cargo xtask suite audit [--from FILE|-] [--sample N] [--seed S]`: spot-checks shared lines. It reads them like `rigs`, picks N at random (default 3; the seed is printed, and the same seed picks the same lines), and compares each with your own runs under `$GAME_OUT/suite` at the same commit and suite version from a clean tree. It compares pass or fail per test, not fps, since the hardware differs. A test that passed and failed in your own runs is not held against the line. Per line it prints:
+	- `matches`;
+	- `differs: <tests>`;
+	- `` no local run at <commit>: run `git switch --detach <commit> && cargo xtask suite run --launch --spots ... --tests ...` ``, the command that makes the run to compare with.
+
+	It exits non-zero when any line differs.
+
+What this gives: the hub authenticates who sent each message, so each line is accountable to its sender, and its exact commit and suite version let anyone repeat the run. Results are accountable and spot-checkable this way, not proven: a sender can still make up a line, but a sampled line that differs from a repeat run shows it.
 
 The page keeps its selection in `$GAME_OUT/suite/selection.json`. Tests added to `spots.toml` later start from their `enabled` flag. `$GAME_OUT` defaults to `~/Library/Caches/macbox-gdk/game`.
 

@@ -1,12 +1,21 @@
 //! Rigs: which Macs run the game how well. A run records the machine it ran
 //! on (`machine` in results.json); `suite share` turns a run into one line
 //! and sends it to the Sommelier hub (topic `rigs`); `suite rigs` reads the
-//! shared lines back and prints a Markdown table.
+//! shared lines back and prints a Markdown table; `suite audit` checks a
+//! random sample of them against the owner's own runs.
+//!
+//! The hub authenticates the sender, so a line is accountable to whoever
+//! sent it, and its commit and suite version let anyone run the same build
+//! and compare. That makes results spot-checkable, not proven.
 //!
 //! The line: `rig: CHIP (xP+yE CPU, z GPU) | N GB | macOS V (BUILD) |
-//! window WxH | commit SHORT [dirty] | suite HASH | fps SPOT V, SPOT V |
-//! N/M pass`. Fields are told apart by their shape, not their place, so
-//! lines with fields missing or added still parse.
+//! window WxH | commit SHA [dirty] | suite HASH | fps SPOT V, SPOT V |
+//! tests SPOT pf-i, SPOT pp | N/M pass`. SHA is the full commit when the
+//! line fits in 400 characters, else 12 digits. `tests` has one character
+//! per test of the spot in spots.toml (fixed by the suite version): `p`
+//! pass, `f` fail, `e` error, `i` info, `-` not run. Fields are told apart
+//! by their shape, not their place, so lines with fields missing or added
+//! still parse.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -141,9 +150,76 @@ fn clean(s: &str) -> String {
     s.replace(['|', '\n', '\r'], " ").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The one-line summary of a run's results.json. Fails when the run has
-/// no machine info (it was made before runs recorded it).
-pub fn line(r: &Value) -> Result<String> {
+/// One character per test status: `p` pass, `f` fail, `e` error, `i` info,
+/// `-` not run.
+fn status_char(s: &Value) -> char {
+    match s.as_str() {
+        Some("pass") => 'p',
+        Some("fail") => 'f',
+        Some("error") => 'e',
+        Some("info") => 'i',
+        _ => '-',
+    }
+}
+
+/// The spots of a plan (a run's spots.json, or spots.toml's spots as JSON)
+/// with all their test ids, enabled or not, in spots.toml's order.
+fn plan_tests(plan: &Value) -> Vec<(String, Vec<String>)> {
+    let ids = |v: &Value| -> Vec<String> { v.as_array().into_iter().flatten().filter_map(|t| t["id"].as_str().map(str::to_owned)).collect() };
+    plan.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| {
+            // spots.json names the list `test`, like spots.toml.
+            let tests = if s["test"].is_array() { &s["test"] } else { &s["tests"] };
+            Some((s["id"].as_str()?.to_owned(), ids(tests)))
+        })
+        .collect()
+}
+
+/// Per spot, each test's status.
+pub type Statuses = Vec<(String, Vec<(String, char)>)>;
+
+/// A run's per-test statuses. With the run's plan (spots.json), each spot
+/// lists every test spots.toml has for it, `-` for those not run, so the
+/// position of a test is fixed by the suite version. Spots with no test run
+/// are left out. Without a plan, only the tests in results.json, in their
+/// order.
+pub fn statuses(r: &Value, plan: Option<&Value>) -> Statuses {
+    let spots = r["spots"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let tests_of = |sid: &str| spots.iter().find(|s| s["id"] == sid).and_then(|s| s["tests"].as_array()).map(Vec::as_slice).unwrap_or_default();
+    let mut out: Statuses = Vec::new();
+    for (sid, ids) in plan.map(plan_tests).unwrap_or_default() {
+        let done = tests_of(&sid);
+        let row: Vec<(String, char)> = ids
+            .into_iter()
+            .map(|id| {
+                let c = done.iter().find(|t| t["id"] == id.as_str()).map_or('-', |t| status_char(&t["status"]));
+                (id, c)
+            })
+            .collect();
+        if row.iter().any(|(_, c)| *c != '-') {
+            out.push((sid, row));
+        }
+    }
+    for s in spots {
+        let Some(sid) = s["id"].as_str() else { continue };
+        if out.iter().any(|(id, _)| id == sid) {
+            continue;
+        }
+        let row: Vec<(String, char)> =
+            tests_of(sid).iter().map(|t| (t["id"].as_str().unwrap_or("?").to_owned(), status_char(&t["status"]))).collect();
+        if row.iter().any(|(_, c)| *c != '-') {
+            out.push((sid.to_owned(), row));
+        }
+    }
+    out
+}
+
+/// The one-line summary of a run's results.json, with its plan
+/// (spots.json) when there is one. Fails when the run has no machine info
+/// (it was made before runs recorded it).
+pub fn line(r: &Value, plan: Option<&Value>) -> Result<String> {
     let m = &r["machine"];
     if !m.is_object() {
         bail!("this run has no machine info (made before runs recorded it); run the suite again");
@@ -159,12 +235,15 @@ pub fn line(r: &Value) -> Result<String> {
     if let Some(w) = m["window"].as_str() {
         head.push(format!("window {}", clean(w)));
     }
-    let sha = r["commit"].as_str().unwrap_or("unknown");
+    let sha = clean(r["commit"].as_str().unwrap_or("unknown"));
     let dirty = if r["dirty"] == true { " dirty" } else { "" };
-    head.push(format!("commit {}{dirty}", sha.chars().take(7).collect::<String>()));
+    // The commit goes in last: its length depends on the room left.
+    let commit_at = head.len();
     if let Some(v) = r["suite_version"].as_str() {
-        head.push(format!("suite {}", v.chars().take(8).collect::<String>()));
+        head.push(format!("suite {}", clean(v)));
     }
+    let tests: Vec<String> =
+        statuses(r, plan).iter().map(|(s, row)| format!("{} {}", clean(s), row.iter().map(|(_, c)| c).collect::<String>())).collect();
     // Per spot with a sanity test: its fps, `-` when it has none.
     let mut fps = Vec::new();
     let (mut pass, mut total) = (0, 0);
@@ -187,24 +266,36 @@ pub fn line(r: &Value) -> Result<String> {
         }
     }
     let tail = format!("{pass}/{total} pass");
-    let build = |fps: &[String], more: usize| {
-        let mut f = fps.join(", ");
-        if more > 0 {
-            f.push_str(&format!(" +{more} more"));
+    let list = |items: &[String], keep: usize| {
+        let mut f = items[..keep].join(", ");
+        if keep < items.len() {
+            f.push_str(&format!(" +{} more", items.len() - keep));
         }
+        f.trim_start().to_owned()
+    };
+    let build = |sha_len: usize, keep_fps: usize, keep_tests: usize| {
         let mut parts = head.clone();
-        if !f.is_empty() {
-            parts.push(format!("fps {f}"));
+        parts.insert(commit_at, format!("commit {}{dirty}", sha.chars().take(sha_len).collect::<String>()));
+        for (name, items, keep) in [("fps", &fps, keep_fps), ("tests", &tests, keep_tests)] {
+            let f = list(items, keep);
+            if !f.is_empty() {
+                parts.push(format!("{name} {f}"));
+            }
         }
         parts.push(tail.clone());
         parts.join(" | ")
     };
-    // Too long: spots from the end go, counted as `+N more`.
-    let mut keep = fps.len();
-    let mut out = build(&fps, 0);
-    while out.chars().count() > MAX_LINE && keep > 0 {
-        keep -= 1;
-        out = build(&fps[..keep], fps.len() - keep);
+    let too_long = |s: &str| s.chars().count() > MAX_LINE;
+    // The full commit when it fits, else 12 digits; then spots from the end
+    // of the longer list go, counted as `+N more`.
+    let (mut kf, mut kt) = (fps.len(), tests.len());
+    let mut out = build(40, kf, kt);
+    if too_long(&out) {
+        out = build(12, kf, kt);
+    }
+    while too_long(&out) && kf + kt > 0 {
+        if kf >= kt { kf -= 1 } else { kt -= 1 }
+        out = build(12, kf, kt);
     }
     Ok(out)
 }
@@ -217,8 +308,13 @@ pub struct Entry {
     pub macos: Option<String>,
     pub window: Option<String>,
     pub commit: Option<String>,
+    pub dirty: bool,
     pub suite: Option<String>,
     pub fps: Vec<(String, Option<f64>)>,
+    /// Per spot, its tests' status characters (see `status_char`).
+    pub tests: Vec<(String, String)>,
+    /// Spots left out of `tests` for length.
+    pub tests_more: usize,
     pub pass: Option<(u64, u64)>,
     pub from: Option<String>,
     pub id: Option<u64>,
@@ -240,7 +336,26 @@ pub fn parse_line(s: &str) -> Option<Entry> {
         } else if let Some(v) = f.strip_prefix("window ") {
             e.window = Some(v.trim().to_owned());
         } else if let Some(v) = f.strip_prefix("commit ") {
-            e.commit = Some(v.trim().to_owned());
+            let mut words = v.split_whitespace();
+            e.commit = words.next().map(str::to_owned);
+            e.dirty = words.any(|w| w == "dirty");
+        } else if let Some(v) = f.strip_prefix("tests ") {
+            for item in v.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+                let (item, more) = match item.split_once(" +") {
+                    Some((a, b)) => (a.trim(), b),
+                    None if item.starts_with('+') => ("", &item[1..]),
+                    None => (item, ""),
+                };
+                if let Some(n) = more.strip_suffix("more").and_then(|n| n.trim().parse().ok()) {
+                    e.tests_more = n;
+                }
+                if let Some((spot, chars)) = item.rsplit_once(char::is_whitespace)
+                    && !chars.is_empty()
+                    && chars.chars().all(|c| "pfei-".contains(c))
+                {
+                    e.tests.push((spot.trim().to_owned(), chars.to_owned()));
+                }
+            }
         } else if let Some(v) = f.strip_prefix("suite ") {
             e.suite = Some(v.trim().to_owned());
         } else if let Some(v) = f.strip_prefix("fps ") {
@@ -311,8 +426,15 @@ pub fn parse_input(text: &str) -> Vec<Entry> {
         .collect()
 }
 
-/// The Markdown table: the newest entry per chip and commit (by message id
-/// where there is one, else the later line), one column per spot's fps.
+/// The commit as the table shows and keys it: 12 digits, and `dirty`.
+fn short_commit(e: &Entry) -> Option<String> {
+    let c: String = e.commit.as_ref()?.chars().take(12).collect();
+    Some(if e.dirty { format!("{c} dirty") } else { c })
+}
+
+/// The Markdown table: the newest entry per chip, commit and suite version
+/// (by message id where there is one, else the later line), one column per
+/// spot's fps.
 pub fn table(entries: &[Entry]) -> String {
     let mut order: Vec<(usize, &Entry)> = entries.iter().enumerate().collect();
     // Newest last: by id where both have one, else by position.
@@ -320,9 +442,9 @@ pub fn table(entries: &[Entry]) -> String {
         (Some(x), Some(y)) => x.cmp(&y),
         _ => a.0.cmp(&b.0),
     });
-    let mut newest: BTreeMap<(String, String), &Entry> = BTreeMap::new();
+    let mut newest: BTreeMap<(String, String, String), &Entry> = BTreeMap::new();
     for (_, e) in order {
-        newest.insert((e.chip.clone(), e.commit.clone().unwrap_or_default()), e);
+        newest.insert((e.chip.clone(), short_commit(e).unwrap_or_default(), e.suite.clone().unwrap_or_default()), e);
     }
     let mut spots: Vec<String> = Vec::new();
     for e in newest.values() {
@@ -333,7 +455,7 @@ pub fn table(entries: &[Entry]) -> String {
         }
     }
     let with_from = newest.values().any(|e| e.from.is_some());
-    let mut head = vec!["Chip".to_owned(), "RAM".into(), "macOS".into(), "Window".into(), "Commit".into()];
+    let mut head = vec!["Chip".to_owned(), "RAM".into(), "macOS".into(), "Window".into(), "Commit".into(), "Suite".into()];
     head.extend(spots.iter().map(|s| format!("{s} fps")));
     head.push("Pass".into());
     if with_from {
@@ -345,7 +467,7 @@ pub fn table(entries: &[Entry]) -> String {
     out.push_str(&format!("|{}\n", "---|".repeat(head.len())));
     for e in newest.values() {
         let opt = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".into());
-        let mut cells = vec![e.chip.clone(), opt(&e.ram), opt(&e.macos), opt(&e.window), opt(&e.commit)];
+        let mut cells = vec![e.chip.clone(), opt(&e.ram), opt(&e.macos), opt(&e.window), opt(&short_commit(e)), opt(&e.suite)];
         for s in &spots {
             let v = e.fps.iter().find(|(id, _)| id == s).and_then(|(_, v)| *v);
             cells.push(v.map_or("-".into(), fmt_fps));
@@ -359,16 +481,31 @@ pub fn table(entries: &[Entry]) -> String {
     out
 }
 
-/// The newest run folder under `base` that has a results.json.
-pub fn newest_run(base: &Path) -> Option<PathBuf> {
+/// The run folders under `base` that have a results.json, oldest first.
+pub fn runs(base: &Path) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(base)
-        .ok()?
+        .into_iter()
+        .flatten()
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| p.join("results.json").is_file())
         .collect();
     dirs.sort();
-    dirs.pop()
+    dirs
+}
+
+/// The newest run folder under `base` that has a results.json.
+pub fn newest_run(base: &Path) -> Option<PathBuf> {
+    runs(base).pop()
+}
+
+/// A run folder's results.json, and its spots.json when it has one.
+fn read_run(dir: &Path) -> Result<(Value, Option<Value>)> {
+    let path = dir.join("results.json");
+    let r: Value = serde_json::from_slice(&std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?)
+        .with_context(|| format!("parsing {}", path.display()))?;
+    let plan = std::fs::read(dir.join("spots.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    Ok((r, plan))
 }
 
 /// The Sommelier client: on PATH, else where the hub's docs put it.
@@ -387,8 +524,10 @@ fn sommelier_bin() -> Option<PathBuf> {
 const SETUP: &str = "To send it: put the `sommelier` client on PATH, and set SOMMELIER_URL (the hub, e.g. wss://HOST) and SOMMELIER_TOKEN_FILE (a file holding your member token; ask the hub's owner for one). See docs/sommelier.md.";
 
 /// `suite share`: the line for a run (default: the newest), sent to the hub
-/// with topic `rigs`, or only printed with `dry_run`.
-pub fn share(run: Option<PathBuf>, dry_run: bool) -> Result<()> {
+/// with topic `rigs`, or only printed with `dry_run`. A run without a
+/// commit is refused, and so is one from a tree with changes unless
+/// `allow_dirty` (its line then says `dirty`).
+pub fn share(run: Option<PathBuf>, dry_run: bool, allow_dirty: bool) -> Result<()> {
     let dir = match run {
         Some(d) => d,
         None => {
@@ -396,13 +535,20 @@ pub fn share(run: Option<PathBuf>, dry_run: bool) -> Result<()> {
             newest_run(&base).with_context(|| format!("no run with a results.json in {}", base.display()))?
         }
     };
-    let path = dir.join("results.json");
-    let r: Value = serde_json::from_slice(&std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?)
-        .with_context(|| format!("parsing {}", path.display()))?;
+    let (r, plan) = read_run(&dir)?;
     if r["state"] != "done" {
         eprintln!("note: run {} is {}, not done", dir.display(), r["state"].as_str().unwrap_or("unknown"));
     }
-    let l = line(&r)?;
+    if !r["commit"].is_string() {
+        bail!("run {} has no commit recorded, so nobody could check it; run the suite again", dir.display());
+    }
+    if r["dirty"] == true && !allow_dirty {
+        bail!(
+            "run {} was made from a tree with uncommitted changes, so its commit does not say what ran. Commit and run again, or pass --allow-dirty (the line then says dirty)",
+            dir.display()
+        );
+    }
+    let l = line(&r, plan.as_ref())?;
     if dry_run {
         println!("{l}");
         return Ok(());
@@ -434,8 +580,8 @@ pub fn share(run: Option<PathBuf>, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
-/// `suite rigs`: the table from a file (`-`: stdin) or from the hub's log.
-pub fn rigs(from: Option<PathBuf>) -> Result<()> {
+/// The shared lines from a file (`-`: stdin) or from the hub's log.
+fn read_entries(from: Option<PathBuf>) -> Result<Vec<Entry>> {
     let text = match from {
         Some(p) if p.as_os_str() == "-" => std::io::read_to_string(std::io::stdin())?,
         Some(p) => std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?,
@@ -457,7 +603,201 @@ pub fn rigs(from: Option<PathBuf>) -> Result<()> {
     if entries.is_empty() {
         bail!("no rig lines found");
     }
-    print!("{}", table(&entries));
+    Ok(entries)
+}
+
+/// `suite rigs`: the table from a file (`-`: stdin) or from the hub's log.
+pub fn rigs(from: Option<PathBuf>) -> Result<()> {
+    print!("{}", table(&read_entries(from)?));
+    Ok(())
+}
+
+/// SplitMix64: a small seeded generator, so a sample can be drawn again.
+struct SplitMix(u64);
+
+impl SplitMix {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+}
+
+/// `n` distinct indices below `len`, the same for the same seed, in
+/// ascending order. All of them when `n >= len`.
+pub fn sample(len: usize, n: usize, seed: u64) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..len).collect();
+    let mut rng = SplitMix(seed);
+    let n = n.min(len);
+    // A partial Fisher-Yates shuffle.
+    for i in 0..n {
+        let j = i + (rng.next() % (len - i) as u64) as usize;
+        idx.swap(i, j);
+    }
+    let mut out = idx[..n].to_vec();
+    out.sort_unstable();
+    out
+}
+
+/// What an audit found for one line.
+#[derive(Debug, PartialEq)]
+pub enum Verdict {
+    /// Every test both sides ran agrees on pass or fail.
+    Matches { runs: usize, tests: usize },
+    /// These tests (`spot:test`) disagree with every local run.
+    Differs(Vec<String>),
+    /// No local run to compare with (or none sharing a test).
+    NoLocal,
+}
+
+/// Pass or fail; None for `info` and tests not run.
+fn passed(c: char) -> Option<bool> {
+    match c {
+        'p' => Some(true),
+        'f' | 'e' => Some(false),
+        _ => None,
+    }
+}
+
+/// A line's per-test results against the owner's own runs at the same
+/// commit and suite version. Test positions are read from each local run's
+/// plan (same suite version: same tests per spot). A test differs when it
+/// passed in the line and failed in every local run that ran it, or the
+/// other way round, so a test that is flaky locally is not held against
+/// the line.
+pub fn compare(line: &[(String, String)], locals: &[Statuses]) -> Verdict {
+    let mut differs = Vec::new();
+    let mut compared = 0;
+    for (spot, chars) in line {
+        let n = chars.chars().count();
+        let all: Vec<&Vec<(String, char)>> = locals.iter().filter_map(|l| l.iter().find(|(s, _)| s == spot).map(|(_, r)| r)).collect();
+        let rows: Vec<&&Vec<(String, char)>> = all.iter().filter(|r| r.len() == n).collect();
+        match (all.first(), rows.first()) {
+            (None, _) => continue,
+            (Some(a), None) => {
+                differs.push(format!("{spot} ({n} tests in the line, {} here)", a.len()));
+                continue;
+            }
+            _ => {}
+        }
+        for (i, c) in chars.chars().enumerate() {
+            let Some(theirs) = passed(c) else { continue };
+            let ours: Vec<bool> = rows.iter().filter_map(|r| passed(r[i].1)).collect();
+            if ours.is_empty() {
+                continue;
+            }
+            compared += 1;
+            if !ours.contains(&theirs) {
+                let word = |p: bool| if p { "pass" } else { "fail" };
+                differs.push(format!("{spot}:{} (line {}, here {})", rows[0][i].0, word(theirs), word(!theirs)));
+            }
+        }
+    }
+    if !differs.is_empty() {
+        Verdict::Differs(differs)
+    } else if compared == 0 {
+        Verdict::NoLocal
+    } else {
+        Verdict::Matches { runs: locals.len(), tests: compared }
+    }
+}
+
+/// Whether a local run is one to audit `e` against: same commit (the line
+/// may hold a prefix), same suite version, and a clean tree.
+fn same_build(r: &Value, e: &Entry) -> bool {
+    let (Some(c), Some(s)) = (e.commit.as_deref(), e.suite.as_deref()) else { return false };
+    c.len() >= 7
+        && r["commit"].as_str().is_some_and(|rc| rc.starts_with(c))
+        && r["suite_version"].as_str().is_some_and(|rs| rs.starts_with(s) || s.starts_with(rs))
+        && r["dirty"] != true
+}
+
+/// The command that makes a local run to audit `e` against. With the
+/// commit's spots.toml (`plan`), it runs exactly the line's tests;
+/// without, the line's spots.
+pub fn audit_command(e: &Entry, plan: Option<&Value>) -> String {
+    let commit = e.commit.as_deref().unwrap_or("COMMIT");
+    let spots: Vec<&str> = e.tests.iter().map(|(s, _)| s.as_str()).collect();
+    let mut cmd = format!("git switch --detach {commit} && cargo xtask suite run --launch");
+    if !spots.is_empty() {
+        cmd.push_str(&format!(" --spots {}", spots.join(",")));
+    }
+    let known = plan.map(plan_tests).unwrap_or_default();
+    let mut tests = Vec::new();
+    for (spot, chars) in &e.tests {
+        let Some((_, ids)) = known.iter().find(|(s, _)| s == spot).filter(|(_, ids)| ids.len() == chars.chars().count()) else {
+            return cmd;
+        };
+        tests.extend(chars.chars().zip(ids).filter(|(c, _)| *c != '-').map(|(_, id)| format!("{spot}:{id}")));
+    }
+    if !tests.is_empty() {
+        cmd.push_str(&format!(" --tests {}", tests.join(",")));
+    }
+    cmd
+}
+
+/// spots.toml's spots at `commit`, as JSON shaped like a run's spots.json.
+fn plan_at(root: &Path, commit: &str) -> Option<Value> {
+    let text = output("git", &["show", &format!("{commit}:tools/macos/game/suite/spots.toml")], Some(root))?;
+    let cfg: super::config::Config = toml::from_str(&text).ok()?;
+    serde_json::to_value(cfg.spots).ok()
+}
+
+/// `suite audit`: checks `n` randomly chosen shared lines (seeded) against
+/// the owner's own runs at the same commit and suite version. Fails when
+/// any line differs.
+pub fn audit(root: &Path, from: Option<PathBuf>, n: usize, seed: Option<u64>) -> Result<()> {
+    let entries = read_entries(from)?;
+    let seed = seed.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64));
+    let base = game_out().join("suite");
+    let local: Vec<(PathBuf, Value, Option<Value>)> =
+        runs(&base).into_iter().filter_map(|d| read_run(&d).ok().map(|(r, p)| (d, r, p))).collect();
+    let picked = sample(entries.len(), n, seed);
+    println!("auditing {} of {} lines (seed {seed}) against {} local runs in {}", picked.len(), entries.len(), local.len(), base.display());
+    let mut bad = 0;
+    for i in picked {
+        let e = &entries[i];
+        let who = match (&e.id, &e.from) {
+            (Some(id), Some(f)) => format!("#{id} {f}"),
+            (Some(id), None) => format!("#{id}"),
+            (None, Some(f)) => f.clone(),
+            (None, None) => format!("line {}", i + 1),
+        };
+        let what = format!(
+            "{who}: {} at {}{} suite {}",
+            e.chip,
+            e.commit.as_deref().unwrap_or("?"),
+            if e.dirty { " (dirty)" } else { "" },
+            e.suite.as_deref().unwrap_or("?")
+        );
+        if e.commit.as_ref().is_none_or(|c| c.len() < 7) || e.suite.is_none() || e.tests.is_empty() {
+            println!("{what}: cannot audit: the line has no commit, suite version or per-test results");
+            continue;
+        }
+        let commit = e.commit.as_deref().unwrap_or_default();
+        // A local run without its spots.json reads positions from the
+        // commit's spots.toml.
+        let at_commit = plan_at(root, commit);
+        let mine: Vec<Statuses> =
+            local.iter().filter(|(_, r, _)| same_build(r, e)).map(|(_, r, p)| statuses(r, p.as_ref().or(at_commit.as_ref()))).collect();
+        match compare(&e.tests, &mine) {
+            Verdict::Matches { runs, tests } => println!("{what}: matches ({tests} tests, {runs} local runs)"),
+            Verdict::Differs(t) => {
+                bad += 1;
+                println!("{what}: differs: {}", t.join(", "));
+            }
+            Verdict::NoLocal => {
+                let cmd = audit_command(e, at_commit.as_ref());
+                let with = if mine.is_empty() { "" } else { " with these tests" };
+                println!("{what}: no local run at {commit}{with}: run `{cmd}`");
+            }
+        }
+    }
+    if bad > 0 {
+        bail!("{bad} line(s) differ from the local runs");
+    }
     Ok(())
 }
 
@@ -494,19 +834,60 @@ mod tests {
 
     #[test]
     fn builds_the_line() {
-        let l = line(&run()).unwrap();
+        let l = line(&run(), None).unwrap();
         assert_eq!(
             l,
-            "rig: Apple M9 Test (8P+4E CPU, 30 GPU) | 36 GB | macOS 99.1 (99A123) | window 1280x720 | commit 0123456 dirty | suite 01234567 | fps alpha 31.3, beta -, gamma 12 | 2/5 pass"
+            "rig: Apple M9 Test (8P+4E CPU, 30 GPU) | 36 GB | macOS 99.1 (99A123) | window 1280x720 | commit 0123456789abcdef0123456789abcdef01234567 dirty | suite 0123456789abcdef | fps alpha 31.3, beta -, gamma 12 | tests alpha pf, beta ei, gamma f, delta p | 2/5 pass"
         );
         assert!(l.len() <= MAX_LINE);
+    }
+
+    /// The plan has every test of each chosen spot, enabled or not.
+    fn plan() -> Value {
+        json!([
+            {"id": "alpha", "test": [{"id": "sanity"}, {"id": "off"}, {"id": "flick"}]},
+            {"id": "beta", "test": [{"id": "sanity"}, {"id": "misses"}]},
+            {"id": "gamma", "test": [{"id": "sanity"}]},
+            {"id": "delta", "test": [{"id": "bar"}, {"id": "later"}]},
+            {"id": "unrun", "test": [{"id": "sanity"}]},
+        ])
+    }
+
+    #[test]
+    fn plan_fixes_test_positions() {
+        let st = statuses(&run(), Some(&plan()));
+        let row = |s: &str| st.iter().find(|(id, _)| id == s).map(|(_, r)| r.iter().map(|(_, c)| c).collect::<String>());
+        assert_eq!(row("alpha").as_deref(), Some("p-f"));
+        assert_eq!(row("beta").as_deref(), Some("ei"));
+        assert_eq!(row("delta").as_deref(), Some("p-"));
+        assert_eq!(row("unrun"), None);
+        assert_eq!(st[0].1[2], ("flick".to_owned(), 'f'));
+        let l = line(&run(), Some(&plan())).unwrap();
+        assert!(l.contains(" | tests alpha p-f, beta ei, gamma f, delta p- | "), "{l}");
+    }
+
+    #[test]
+    fn short_commit_when_the_full_one_does_not_fit() {
+        let mut r = run();
+        // Padded to just over the limit with the full commit.
+        let spots: Vec<Value> = (0..4)
+            .map(|i| json!({"id": format!("spot-{i:02}"), "tests": [{"id": "sanity", "kind": "sanity", "status": "pass", "value": 30.0}]}))
+            .collect();
+        r["spots"] = json!(spots);
+        let full = line(&r, None).unwrap();
+        assert!(full.contains("commit 0123456789abcdef0123456789abcdef01234567 dirty"), "{full}");
+        r["machine"]["chip"] = json!(format!("Apple M9 Test {}", "x".repeat(MAX_LINE - full.chars().count() + 5)));
+        let short = line(&r, None).unwrap();
+        assert!(short.chars().count() <= MAX_LINE);
+        assert!(short.contains("commit 0123456789ab dirty |"), "{short}");
+        assert!(!short.contains(" more"), "{short}");
     }
 
     #[test]
     fn line_needs_machine_info() {
         let mut r = run();
         r.as_object_mut().unwrap().remove("machine");
-        assert!(line(&r).is_err());
+        assert!(line(&r, None).is_err());
     }
 
     #[test]
@@ -516,25 +897,33 @@ mod tests {
             .map(|i| json!({"id": format!("spot-number-{i}"), "tests": [{"kind": "sanity", "status": "pass", "value": 30.0}]}))
             .collect();
         r["spots"] = json!(spots);
-        let l = line(&r).unwrap();
+        let l = line(&r, None).unwrap();
         assert!(l.chars().count() <= MAX_LINE, "{} chars", l.len());
         assert!(l.contains(" more | 60/60 pass"), "{l}");
+        assert!(l.contains("commit 0123456789ab dirty |"), "{l}");
         let e = parse_line(&l).unwrap();
         assert!(!e.fps.is_empty() && e.fps.len() < 60);
         assert!(e.fps.iter().all(|(s, v)| s.starts_with("spot-number-") && *v == Some(30.0)), "{:?}", e.fps);
+        assert!(!e.tests.is_empty() && e.tests.len() < 60);
+        assert_eq!(e.tests.len() + e.tests_more, 60);
+        assert!(e.tests.iter().all(|(s, c)| s.starts_with("spot-number-") && c == "p"), "{:?}", e.tests);
         assert_eq!(e.pass, Some((60, 60)));
     }
 
     #[test]
     fn line_round_trips() {
-        let e = parse_line(&line(&run()).unwrap()).unwrap();
+        let e = parse_line(&line(&run(), None).unwrap()).unwrap();
         assert_eq!(e.chip, "Apple M9 Test (8P+4E CPU, 30 GPU)");
         assert_eq!(e.ram.as_deref(), Some("36 GB"));
         assert_eq!(e.macos.as_deref(), Some("99.1 (99A123)"));
         assert_eq!(e.window.as_deref(), Some("1280x720"));
-        assert_eq!(e.commit.as_deref(), Some("0123456 dirty"));
-        assert_eq!(e.suite.as_deref(), Some("01234567"));
+        assert_eq!(e.commit.as_deref(), Some("0123456789abcdef0123456789abcdef01234567"));
+        assert!(e.dirty);
+        assert_eq!(e.suite.as_deref(), Some("0123456789abcdef"));
         assert_eq!(e.fps, vec![("alpha".into(), Some(31.3)), ("beta".into(), None), ("gamma".into(), Some(12.0))]);
+        let t = |s: &str, c: &str| (s.to_owned(), c.to_owned());
+        assert_eq!(e.tests, vec![t("alpha", "pf"), t("beta", "ei"), t("gamma", "f"), t("delta", "p")]);
+        assert_eq!(e.tests_more, 0);
         assert_eq!(e.pass, Some((2, 5)));
     }
 
@@ -547,6 +936,13 @@ mod tests {
         assert_eq!(e.pass, Some((3, 4)));
         assert_eq!(e.fps, vec![("a".into(), Some(20.0)), ("b".into(), None)]);
         assert_eq!(e.commit, None);
+        assert!(e.tests.is_empty());
+        // An older line's short commit; a cut tests list; a garbled entry.
+        let e = parse_line("rig: Apple M7 | commit abcdef1 dirty | tests a pf, b x?z, c p- +2 more").unwrap();
+        assert_eq!((e.commit.as_deref(), e.dirty), (Some("abcdef1"), true));
+        assert_eq!(e.tests, vec![("a".into(), "pf".into()), ("c".into(), "p-".into())]);
+        assert_eq!(e.tests_more, 2);
+        assert_eq!(parse_line("rig: Apple M7 | tests +3 more").unwrap().tests_more, 3);
         assert!(parse_line("hello there").is_none());
         assert!(parse_line("rig:  | 1/2 pass").is_none());
     }
@@ -574,19 +970,23 @@ mod tests {
     fn table_keeps_the_newest_per_chip_and_commit() {
         let es = parse_input(
             &[
-                r#"{"id": 9, "from": "b", "body": "rig: Apple M7 | 16 GB | commit aaaaaaa | fps a 25 | 1/1 pass"}"#,
-                r#"{"id": 7, "from": "a", "body": "rig: Apple M7 | 16 GB | commit aaaaaaa | fps a 20 | 0/1 pass"}"#,
-                r#"{"id": 10, "from": "c", "body": "rig: Apple M8 | 24 GB | commit bbbbbbb | fps a 40, b 35.5 | 2/2 pass"}"#,
+                r#"{"id": 9, "from": "b", "body": "rig: Apple M7 | 16 GB | commit aaaaaaaaaaaaaaaa | suite 1111 | fps a 25 | 1/1 pass"}"#,
+                r#"{"id": 7, "from": "a", "body": "rig: Apple M7 | 16 GB | commit aaaaaaaaaaaa | suite 1111 | fps a 20 | 0/1 pass"}"#,
+                r#"{"id": 8, "from": "d", "body": "rig: Apple M7 | 16 GB | commit aaaaaaaaaaaa | suite 2222 | fps a 22 | 1/1 pass"}"#,
+                r#"{"id": 6, "from": "e", "body": "rig: Apple M7 | 16 GB | commit aaaaaaaaaaaa dirty | suite 1111 | fps a 99 | 1/1 pass"}"#,
+                r#"{"id": 10, "from": "c", "body": "rig: Apple M8 | 24 GB | commit bbbbbbb | suite 1111 | fps a 40, b 35.5 | 2/2 pass"}"#,
             ]
             .join("\n"),
         );
         let t = table(&es);
         let lines: Vec<&str> = t.lines().collect();
-        assert_eq!(lines[0], "| Chip | RAM | macOS | Window | Commit | a fps | b fps | Pass | From |");
-        assert_eq!(lines[1], "|---|---|---|---|---|---|---|---|---|");
-        assert_eq!(lines[2], "| Apple M7 | 16 GB | - | - | aaaaaaa | 25 | - | 1/1 | b |");
-        assert_eq!(lines[3], "| Apple M8 | 24 GB | - | - | bbbbbbb | 40 | 35.5 | 2/2 | c |");
-        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "| Chip | RAM | macOS | Window | Commit | Suite | a fps | b fps | Pass | From |");
+        assert_eq!(lines[1], "|---|---|---|---|---|---|---|---|---|---|");
+        assert_eq!(lines[2], "| Apple M7 | 16 GB | - | - | aaaaaaaaaaaa | 1111 | 25 | - | 1/1 | b |");
+        assert_eq!(lines[3], "| Apple M7 | 16 GB | - | - | aaaaaaaaaaaa | 2222 | 22 | - | 1/1 | d |");
+        assert_eq!(lines[4], "| Apple M7 | 16 GB | - | - | aaaaaaaaaaaa dirty | 1111 | 99 | - | 1/1 | e |");
+        assert_eq!(lines[5], "| Apple M8 | 24 GB | - | - | bbbbbbb | 1111 | 40 | 35.5 | 2/2 | c |");
+        assert_eq!(lines.len(), 6);
     }
 
     #[test]
@@ -622,5 +1022,70 @@ mod tests {
             }
         }
         assert_eq!(newest_run(d.path()), Some(d.path().join("20260102-000000")));
+    }
+
+    #[test]
+    fn sampling_is_seeded() {
+        let a = sample(50, 5, 42);
+        assert_eq!(a, sample(50, 5, 42));
+        assert_eq!(a.len(), 5);
+        assert!(a.windows(2).all(|w| w[0] < w[1]) && a.iter().all(|&i| i < 50));
+        assert_ne!(a, sample(50, 5, 43));
+        assert_eq!(sample(3, 10, 1), vec![0, 1, 2]);
+        assert!(sample(0, 3, 1).is_empty());
+    }
+
+    fn st(rows: &[(&str, &[(&str, char)])]) -> Statuses {
+        rows.iter().map(|(s, r)| (s.to_string(), r.iter().map(|(t, c)| (t.to_string(), *c)).collect())).collect()
+    }
+
+    fn tl(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+        rows.iter().map(|(s, c)| (s.to_string(), c.to_string())).collect()
+    }
+
+    #[test]
+    fn compares_pass_and_fail_per_test() {
+        let local = st(&[("alpha", &[("sanity", 'p'), ("off", '-'), ("flick", 'f')]), ("beta", &[("sanity", 'e'), ("misses", 'i')])]);
+        // Same results; error counts as fail; info and not-run are skipped.
+        assert_eq!(compare(&tl(&[("alpha", "pff"), ("beta", "fp")]), std::slice::from_ref(&local)), Verdict::Matches { runs: 1, tests: 3 });
+        // A flipped test is named.
+        assert_eq!(
+            compare(&tl(&[("alpha", "p-p"), ("beta", "pi")]), std::slice::from_ref(&local)),
+            Verdict::Differs(vec!["alpha:flick (line pass, here fail)".into(), "beta:sanity (line pass, here fail)".into()])
+        );
+        // A test flaky locally is not held against the line.
+        let other = st(&[("alpha", &[("sanity", 'p'), ("off", '-'), ("flick", 'p')])]);
+        assert_eq!(compare(&tl(&[("alpha", "p-p")]), &[local.clone(), other]), Verdict::Matches { runs: 2, tests: 2 });
+        // A spot with another number of tests differs.
+        assert!(matches!(compare(&tl(&[("alpha", "pf")]), std::slice::from_ref(&local)), Verdict::Differs(d) if d[0].starts_with("alpha (2 tests")));
+        // Nothing in common, or no local run.
+        assert_eq!(compare(&tl(&[("gamma", "p")]), &[local]), Verdict::NoLocal);
+        assert_eq!(compare(&tl(&[("alpha", "pff")]), &[]), Verdict::NoLocal);
+    }
+
+    #[test]
+    fn audits_only_against_the_same_clean_build() {
+        let e = parse_line("rig: Apple M7 | commit 0123456789ab | suite 0123456789abcdef | tests alpha p | 1/1 pass").unwrap();
+        let mut r = run();
+        r["dirty"] = json!(false);
+        assert!(same_build(&r, &e));
+        r["suite_version"] = json!("fedcba9876543210");
+        assert!(!same_build(&r, &e));
+        let mut r = run();
+        assert!(!same_build(&r, &e), "a dirty local run is no reference");
+        r["dirty"] = json!(false);
+        r["commit"] = json!("1123456789abcdef0123456789abcdef01234567");
+        assert!(!same_build(&r, &e));
+    }
+
+    #[test]
+    fn audit_command_runs_the_lines_tests() {
+        let e = parse_line("rig: Apple M7 | commit 0123456789ab | suite 0123456789abcdef | tests alpha p-f, beta ei | 1/3 pass").unwrap();
+        assert_eq!(
+            audit_command(&e, Some(&plan())),
+            "git switch --detach 0123456789ab && cargo xtask suite run --launch --spots alpha,beta --tests alpha:sanity,alpha:flick,beta:sanity,beta:misses"
+        );
+        // Without the commit's spots.toml, only the spots.
+        assert_eq!(audit_command(&e, None), "git switch --detach 0123456789ab && cargo xtask suite run --launch --spots alpha,beta");
     }
 }
