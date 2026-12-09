@@ -16,7 +16,7 @@ User-supplied, unencrypted executables only. This repository contains no game fi
 ### 1. Clone and build everything (one command)
 
 ```bash
-git clone https://github.com/srt54558/macbox-gdk.git
+git clone https://github.com/nnmrts/macbox-gdk.git
 cd macbox-gdk
 GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 ```
@@ -279,6 +279,7 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | `MACBOX_MOUSE_DEADZONE` | float | `0.16` | Right-stick deadzone compensation for mouse look. |
 | `MACBOX_STEER_RAMP` | `0`, `1` | `1` | Smooth analog steering ramp on `A`/`D` for driving. |
 | `MACBOX_INPUT_LATCH` / `MACBOX_INPUT_REFOCUS` | `0`, `1` | `1` | Latch fast key taps between polls and clear held keys on window refocus. |
+| `MACBOX_PROMPTS` | `auto`, `playstation`, `xbox`, `keys` | `auto` | Button pictures: `auto` shows PlayStation symbols when a DualSense is connected at start, otherwise the title's Xbox ones; `keys` shows the keyboard keys. Only for title builds the prompt hook knows; others keep Xbox. |
 
 ### Profiling & Debugging
 | Variable | Values | Default | Description |
