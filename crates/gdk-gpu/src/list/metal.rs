@@ -926,6 +926,7 @@ impl Recording {
 
     /// Emits a scoped barrier (see [`Self::emit_barrier_with_res`], which
     /// notes a barrier without `BARRIER_NO_INDIRECT_BIT` inside a pass).
+    #[cfg(test)]
     fn emit_pass_barrier(&mut self, flags: u64) {
         self.emit_barrier_with_res(flags, &[]);
     }
@@ -3212,7 +3213,9 @@ fn transition_needs_compute_barrier(before: u32, after: u32) -> bool {
     // NON_PIXEL_SHADER_RESOURCE, INDIRECT_ARGUMENT, COPY_DEST, COPY_SOURCE,
     // RAYTRACING_ACCELERATION_STRUCTURE).
     const COMPUTE_STATES: u32 = 0x8 | 0x40 | 0x200 | 0x400 | 0x800 | 0x0040_0000;
-    const WRITE_STATES: u32 = 0x4 | 0x8 | 0x10 | 0x100 | 0x400 | 0x1000;
+    // RAYTRACING_ACCELERATION_STRUCTURE counts as a write: builds write the
+    // structure while it is in that state.
+    const WRITE_STATES: u32 = 0x4 | 0x8 | 0x10 | 0x100 | 0x400 | 0x1000 | 0x0040_0000;
     let touches_compute =
         before == 0 || after == 0 || (before & COMPUTE_STATES) != 0 || (after & COMPUTE_STATES) != 0;
     let has_write =

@@ -274,7 +274,11 @@ mod tests {
 
     #[test]
     fn metal_hardware_blas_tlas_build_and_gpu_header() {
-        let m = crate::metal::metal().expect("Metal backend must be initialized");
+        // Like the other GPU tests: skipped without the bridge.
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED metal_hardware_blas_tlas_build_and_gpu_header: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
         assert!(
             m.supports_raytracing(),
             "Apple Silicon GPU must report supportsRaytracing"

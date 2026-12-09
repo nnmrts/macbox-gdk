@@ -1673,6 +1673,7 @@ pub(crate) fn read_mapped(this: This) -> bool {
     !this.is_null() && resource(this).read_mapped.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(windows)]
 pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
     const TEXTURE_2D: u32 = 3;
     if this.is_null() {

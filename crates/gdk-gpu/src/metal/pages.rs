@@ -652,6 +652,7 @@ static MISSES: Mutex<std::collections::BTreeMap<u64, u64>> = Mutex::new(std::col
 /// A report of the missed pages ([`MISSES`]) and of the 256 MiB regions
 /// with no block shaders reached (block 0's bits, which the drain leaves),
 /// for the trainer's `misses`; `reset` clears both after reporting.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn misses_report(reset: bool) -> String {
     use std::fmt::Write as _;
     let mut s = String::new();
