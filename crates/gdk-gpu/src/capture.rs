@@ -1653,6 +1653,7 @@ fn metal_stats(frame: u64, targets: &[(std::sync::Arc<crate::metal::texture::Met
 /// - natives (`crate::natives`): `pos`, `tp x y z`, `time h [m]`, `clock`, `pauseclock 0|1`,
 ///   `weather <name>`, `weatherclear`, `freeze 0|1`, `ncall 0xID cell...`, `has 0xID...`, `natives`,
 ///   `cam` (idle camera, camera angles), `heading deg`, `every 0xID cell...` (each tick), `everyclear`;
+/// - `hud [on|off]`: shows or hides the FPS overlay (as F1 does), and says which;
 /// - `watchw <addr> [len] [secs]`: the instruction that next writes there, and its registers;
 /// - `findd <x> <y> [tol]`: two consecutive f64 near x, y; `scandr <lo> <hi>`: f64 candidates;
 /// - `pokef <addr> <v>...`: writes f32s;
@@ -2252,6 +2253,17 @@ fn trainer_run(line: &str) -> String {
             trainer_watchw(addr as usize, len, f(3).unwrap_or(5.0))
         }
         Some("misses") => crate::metal::pages::misses_report(w.get(1) == Some(&"reset")),
+        Some("hud") => {
+            use std::sync::atomic::Ordering;
+            let h = &crate::metal::HUD_HIDDEN;
+            match w.get(1).copied() {
+                Some("off") => h.store(true, Ordering::Relaxed),
+                Some("on") => h.store(false, Ordering::Relaxed),
+                None => {}
+                Some(_) => return "usage: hud [on|off]\n".into(),
+            }
+            format!("hud {}\n", if h.load(Ordering::Relaxed) { "off" } else { "on" })
+        }
         Some("peek") => {
             let Some(addr) = w.get(1).and_then(|s| trainer_num(s)) else { return "usage: peek addr [n]\n".into() };
             let n = w.get(2).and_then(|s| s.parse::<usize>().ok()).unwrap_or(16).min(1024);

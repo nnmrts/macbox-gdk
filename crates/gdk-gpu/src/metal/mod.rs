@@ -824,11 +824,14 @@ impl Metal {
     }
 }
 
+/// The FPS overlay hidden: F1 flips it, the trainer's `hud` sets it.
+pub(crate) static HUD_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Whether the FPS overlay is hidden: F1 shows and hides it.
 fn hud_hidden() -> bool {
     use std::sync::atomic::AtomicBool;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-    static HIDDEN: AtomicBool = AtomicBool::new(false);
+    static HIDDEN: &AtomicBool = &HUD_HIDDEN;
     static HELD: AtomicBool = AtomicBool::new(false);
     const VK_F1: i32 = 0x70;
     // SAFETY: a plain key-state query.
