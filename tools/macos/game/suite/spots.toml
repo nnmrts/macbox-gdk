@@ -239,8 +239,9 @@ region = [0.0, 0.0, 1.0, 1.0]
 key = "Triangle"
 wait = 3.0
 # 2026-12-09: switching it changes nothing on screen (the bug: 0.6, the
-# frames' own spread). Midnight to noon here: 12.4 -> 84.5.
-min = 10
+# frames' own spread). Midnight to noon here: 12.4 -> 84.5. Working, it
+# rose 10.3 and 9.8 in two runs (2026-12-09 15:04, 15:31).
+min = 8
 
 [[spot]]
 id = "sidewalk"
