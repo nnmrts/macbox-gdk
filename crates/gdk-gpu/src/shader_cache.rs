@@ -663,6 +663,15 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
             key
         }
     };
+    // And pairing tried before half-local reads (`MACBOX_PAIRED_FIRST=1`).
+    let key = if paired_first(options) {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"paired first");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     if key == *build {
         return build;
     }
@@ -757,6 +766,20 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
     }
 }
 
+/// `MACBOX_PAIRED_FIRST=1` (off by default), with paired waves and
+/// half-local reads both on: a program is first translated without
+/// half-local reads, so pairing runs the console's 64 lanes in one host
+/// wave exactly, where half-local reads answer each 32-lane half from its
+/// own lanes (bands of 4 rows in an 8x8 tile); the approximation is the
+/// fallback for what pairing refuses. Pairing costs GPU time: measured on
+/// a 24 GB M5 Pro, a frame's GPU time rose from about 30 ms to 49 ms.
+fn paired_first(options: gdk_shader::emit::Options) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    options.paired_waves
+        && options.halves_local
+        && *ON.get_or_init(|| crate::switch::on("MACBOX_PAIRED_FIRST"))
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one, and whether it came from there.
 /// Game-specific (`MACBOX_CONSERVATIVE_HIZ`, on unless `0`):
@@ -803,8 +826,18 @@ pub(crate) fn host_shader_with(
     // The whole-wave switch's LDS part, if a list leaves this program out.
     options.halves_whole_wave_no_lds =
         options.halves_whole_wave && !crate::mac_switches::whole_wave_lds_for(container);
-    let translate =
-        |c: &[u8]| gdk_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        if paired_first(options) {
+            let exact = gdk_shader::emit::Options {
+                halves_local: false,
+                ..options
+            };
+            if let Ok(t) = gdk_shader::emit::translate_with(c, exact) {
+                return Ok(t);
+            }
+        }
+        gdk_shader::emit::translate_with(c, options).map_err(|e| e.to_string())
+    };
     let build = translation_build(options);
     match CACHE.get() {
         Some(cache) => cached(cache, build, container, translate),
