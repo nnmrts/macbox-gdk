@@ -419,6 +419,8 @@ pub(crate) struct SubmitArgs {
     pub(crate) ok: u64,
     pub(crate) serial: u64,
     pub(crate) bad: u64,
+    /// The frame the stream was recorded in, for GPU error reports.
+    pub(crate) frame: u64,
 }
 
 #[repr(C)]

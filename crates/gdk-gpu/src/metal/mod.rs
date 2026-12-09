@@ -467,7 +467,12 @@ impl Metal {
         #[cfg(feature = "diagnostics")]
         crate::capture::census_submit();
         let words = stream.sealed();
-        let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
+        let mut a = SubmitArgs {
+            stream: words.as_ptr() as u64,
+            words: words.len() as u64,
+            frame: crate::frame::current(),
+            ..Default::default()
+        };
         // SAFETY: the entry's struct; the stream and its argument bytes
         // outlive the call (the library copies arguments as it encodes).
         unsafe { self.bridge.call(Call::Submit, &mut a) };
@@ -479,7 +484,12 @@ impl Metal {
     pub(crate) fn submit_words(&self, words: &[u64]) -> Result<u64, u64> {
         #[cfg(feature = "diagnostics")]
         crate::capture::census_submit();
-        let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
+        let mut a = SubmitArgs {
+            stream: words.as_ptr() as u64,
+            words: words.len() as u64,
+            frame: crate::frame::current(),
+            ..Default::default()
+        };
         // SAFETY: the entry's struct; the words and the argument bytes they
         // point at outlive the call.
         unsafe { self.bridge.call(Call::Submit, &mut a) };
