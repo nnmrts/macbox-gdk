@@ -4031,7 +4031,7 @@ mod tests {
         // SAFETY: a fresh allocation of ours.
         let at = unsafe { VirtualAlloc(std::ptr::null(), 2 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
         crate::metal::memory::wrap(at as usize, 1 << 16);
-        let mut stripe = HashMap::new();
+        let mut stripe = HashMap::default();
         let mut last_chunk_wrap = (0u32, 0u64);
         let epoch = crate::metal::memory::wrap_epoch();
         let _ = h.write_inline_buffer_in_stripe(&mut stripe, 5, 41, at, 2 << 16, 0, false, [0; 4], 0, epoch, &mut last_chunk_wrap);
