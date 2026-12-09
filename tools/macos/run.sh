@@ -196,7 +196,7 @@ d MACBOX_DATA_DIR "$HOME/Library/Application Support/macbox-gdk/data"
 mkdir -p "$MACBOX_DATA_DIR"
 
 # Convert POSIX /... path env vars to Wine Z:\... paths for gdk-run.exe.
-for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DIR MACBOX_BCPACK_TABLES MACBOX_CONFIG MACBOX_KEYS_FILE MACBOX_CAPTURE MACBOX_AB_FILE; do
+for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DIR MACBOX_BCPACK_TABLES MACBOX_CONFIG MACBOX_KEYS_FILE MACBOX_CAPTURE MACBOX_AB_FILE MACBOX_SHADER_REPLACE; do
     eval "val=\${$var:-}"
     if [ -n "$val" ]; then
         export "$var=$(winpath "$val")"

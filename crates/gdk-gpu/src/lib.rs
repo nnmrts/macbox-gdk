@@ -139,6 +139,9 @@ pub mod root;
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
+// `MACBOX_SHADER_REPLACE`; plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod shader_replace;
 #[cfg(windows)]
 mod shadow;
 #[cfg(any(windows, test))]

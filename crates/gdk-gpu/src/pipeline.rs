@@ -272,8 +272,17 @@ impl Shader {
                     self.reload_container(&mut container);
                     let _ = gdk_shader::emit::code_table_loads();
                     let _ = gdk_shader::emit::halves_order_sites();
-                    let done = translate(&container, self.options);
+                    let mut done = translate(&container, self.options);
                     dump_refused(&self.hash, &container, &done);
+                    // `MACBOX_SHADER_REPLACE`: hand-written code in place of
+                    // the translation's, its interface kept. Not for the
+                    // variants with options of their own (thread counts).
+                    if self.options.is_none()
+                        && let Ok(t) = &mut done.0
+                        && let Some(code) = crate::shader_replace::replacement(&self.hash, self.stage)
+                    {
+                        t.host.dxil = code;
+                    }
                     note_code_table_loads(&self.hash, &done);
                     note_halves_order(&self.hash, &done);
                     // After the translation, not before: if it panics, the
