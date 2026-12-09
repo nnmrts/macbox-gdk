@@ -90,7 +90,18 @@ fn build() -> &'static [u8; 32] {
                 "MACBOX_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        key(gdk_shader::SOURCE_HASH, ENCODING, limit, host_wave32())
+        let mut k = key(gdk_shader::SOURCE_HASH, ENCODING, limit, host_wave32());
+        // Local fix: the programs `MACBOX_WALK_PARTIAL` names are translated differently, so the
+        // cache keys on the list.
+        if let Ok(v) = std::env::var("MACBOX_WALK_PARTIAL")
+            && !v.trim().is_empty()
+        {
+            let h = blake3::hash(v.trim().as_bytes());
+            for (a, b) in k.iter_mut().zip(h.as_bytes()) {
+                *a ^= *b;
+            }
+        }
+        k
     })
 }
 
@@ -157,14 +168,24 @@ fn rounds_on(locks: bool, var: Option<&str>) -> bool {
 }
 
 /// Whether compute shaders' biased samples run as scaled gradient samples:
-/// under Wine, whose D3DMetal ignores the bias there .
-/// `MACBOX_BIAS_AS_GRADIENTS=0` or `1` overrides.
+/// under Wine with D3D12/D3DMetal (`!crate::metal::on()`), where D3DMetal
+/// ignores the bias in compute; on native Metal (`MACBOX_GPU=metal`)
+/// `libmetalirconverter` supports `sampleBias` directly, whereas rewriting it
+/// to `DerivFineX/Y` `sampleGrad` breaks non-quad compute threads and cubemap
+/// face edges. `MACBOX_BIAS_AS_GRADIENTS=0` or `1` overrides.
+fn bias_as_gradients_for(var: Option<&str>, under_wine: bool, metal_on: bool) -> bool {
+    match var {
+        Some("0") => false,
+        Some("1") => true,
+        _ => under_wine && !metal_on,
+    }
+}
+
 fn bias_as_gradients() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("MACBOX_BIAS_AS_GRADIENTS").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => under_wine(),
+    *ON.get_or_init(|| {
+        let var = std::env::var("MACBOX_BIAS_AS_GRADIENTS").ok();
+        bias_as_gradients_for(var.as_deref(), under_wine(), crate::metal::on())
     })
 }
 
@@ -641,6 +662,33 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
             h.update(b"max vgprs");
             h.update(&max_vgprs.to_le_bytes());
         }
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    let key = {
+        let env_on = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        };
+        if env_on("MACBOX_METAL_HW_RT") && env_on("MACBOX_METAL_HW_RT_SHADERS") {
+            let mut h = blake3::Hasher::new();
+            h.update(&key);
+            h.update(b"hw rt shaders");
+            let mode = u8::from(env_on("MACBOX_METAL_HW_RT_ALL"))
+                | (u8::from(env_on("MACBOX_METAL_HW_RT_CANDIDATES")) << 1);
+            h.update(&[mode]);
+            *h.finalize().as_bytes()
+        } else {
+            key
+        }
+    };
+    // And pairing tried before half-local reads (`MACBOX_PAIRED_FIRST=1`).
+    let key = if paired_first(options) {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"paired first");
         *h.finalize().as_bytes()
     } else {
         key

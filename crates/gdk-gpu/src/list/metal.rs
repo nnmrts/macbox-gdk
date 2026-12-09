@@ -801,6 +801,14 @@ fn with_state(this: This, f: impl FnOnce(&mut Recording)) {
 /// Runs `f` with list `this`'s recording for command methods that may resolve
 /// title memory, pinning wraps directly into the current segment's `Pins`.
 fn with(this: This, f: impl FnOnce(&mut Recording)) {
+    let trace = crate::metal::frame_trace::counters().map(|counts| (counts, std::time::Instant::now()));
+    record_with_pins(this, f);
+    if let Some((counts, started)) = trace {
+        counts.list(started.elapsed());
+    }
+}
+
+fn record_with_pins(this: This, f: impl FnOnce(&mut Recording)) {
     // SAFETY: called from the list's own methods.
     let list = unsafe { &*this.cast::<List>() };
     let mut r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
@@ -3093,6 +3101,10 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
             mv_scale = ?desc.mv_scale,
             pre_exposure = desc.pre_exposure,
             sharpness = desc.sharpness,
+            near_plane = desc.near_plane,
+            far_plane = desc.far_plane,
+            fov_deg = desc.fov_deg,
+            delta_time = desc.delta_time,
             flags = format_args!("{:#x}", desc.flags),
             "MetalFX upscaling first dispatch"
         );
@@ -3132,10 +3144,7 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
             desc.mv_scale,
             desc.pre_exposure,
             desc.sharpness,
-            desc.camera_near,
-            desc.camera_far,
-            desc.camera_fov_rad,
-            desc.frame_time_ms,
+            [desc.near_plane, desc.far_plane, desc.fov_deg, desc.delta_time],
             desc.flags,
         );
         r.current.stream.barrier();
@@ -3793,6 +3802,32 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
     });
 }
 
+/// The width of each channel of an integer view format, for its clear
+/// values; 32 for formats that aren't 8-, 16- or 10:10:10:2-bit integers.
+fn integer_channel_bits(view_format: u64) -> [u32; 4] {
+    match view_format {
+        format::mtl::R8_UINT | format::mtl::RG8_UINT | format::mtl::RGBA8_UINT | format::mtl::R8_SINT
+        | format::mtl::RG8_SINT | format::mtl::RGBA8_SINT => [8; 4],
+        format::mtl::R16_UINT | format::mtl::RG16_UINT | format::mtl::RGBA16_UINT | format::mtl::R16_SINT
+        | format::mtl::RG16_SINT | format::mtl::RGBA16_SINT => [16; 4],
+        format::mtl::RGB10A2_UINT => [10, 10, 10, 2],
+        _ => [32; 4],
+    }
+}
+
+/// The words a partial clear writes for `colour` in a view of `view_format`:
+/// the float's bits for float and normalized formats (`type_off` 0), and for
+/// unsigned (1) and signed (2) integers the closest value in each channel's
+/// range (D3D11.3 5.2.3.1, [`crate::int_clear`]).
+fn clear_words(view_format: u64, type_off: u64, colour: [f32; 4]) -> [u32; 4] {
+    let bits = integer_channel_bits(view_format);
+    match type_off {
+        1 => std::array::from_fn(|i| crate::int_clear::unsigned(colour[i], bits[i])),
+        2 => std::array::from_fn(|i| crate::int_clear::signed(colour[i], bits[i]) as u32),
+        _ => colour.map(f32::to_bits),
+    }
+}
+
 extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], count: u32, rects: *const super::Rect) {
     let Some(record) = crate::descriptor::rtv_record(handle) else { return };
     // SAFETY: four floats.
@@ -3811,25 +3846,7 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                     && rects[0].right >= size.0 as i32
                     && rects[0].bottom >= size.1 as i32);
             let first = a.slice;
-            let type_off = match view_format {
-                format::mtl::R8_UINT | format::mtl::R16_UINT | format::mtl::R32_UINT | format::mtl::RG8_UINT
-                | format::mtl::RG16_UINT | format::mtl::RG32_UINT | format::mtl::RGBA8_UINT
-                | format::mtl::RGBA16_UINT | format::mtl::RGBA32_UINT | format::mtl::RGB10A2_UINT => 1,
-                format::mtl::R8_SINT | format::mtl::R16_SINT | format::mtl::R32_SINT | format::mtl::RG8_SINT
-                | format::mtl::RG16_SINT | format::mtl::RG32_SINT | format::mtl::RGBA8_SINT
-                | format::mtl::RGBA16_SINT | format::mtl::RGBA32_SINT => 2,
-                _ => 0,
-            };
-            // An integer clear a load action's colour cannot carry exactly
-            // (R32_UINT cleared to +inf, which D3D saturates to all
-            // ones) is written as integers instead.
-            let inexact = type_off != 0 && colour.iter().any(|c| !(c.abs() < 16_777_216.0));
-            if (!full_clear || inexact) && format::shader_writable(view_format) && t.usage & 2 != 0 {
-                let rects: &[super::Rect] = if full_clear {
-                    &[super::Rect { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 }]
-                } else {
-                    rects
-                };
+            if !full_clear && format::shader_writable(view_format) && t.usage & 2 != 0 {
                 r.end_pass();
                 r.flush_clears_for_handle(t.handle);
                 let kind = if slice_count > 1 && t.kind != crate::metal::texture::kind::THREE {
@@ -3846,11 +3863,16 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                         crate::metal::texture::kind::THREE => 7,
                         _ => 1,
                     };
-                    let vals = match type_off {
-                        1 => colour.map(|c| c as u32),
-                        2 => colour.map(|c| (c as i32) as u32),
-                        _ => colour.map(f32::to_bits),
+                    let type_off = match view_format {
+                        format::mtl::R8_UINT | format::mtl::R16_UINT | format::mtl::R32_UINT | format::mtl::RG8_UINT
+                        | format::mtl::RG16_UINT | format::mtl::RG32_UINT | format::mtl::RGBA8_UINT
+                        | format::mtl::RGBA16_UINT | format::mtl::RGBA32_UINT | format::mtl::RGB10A2_UINT => 1,
+                        format::mtl::R8_SINT | format::mtl::R16_SINT | format::mtl::R32_SINT | format::mtl::RG8_SINT
+                        | format::mtl::RG16_SINT | format::mtl::RG32_SINT | format::mtl::RGBA8_SINT
+                        | format::mtl::RGBA16_SINT | format::mtl::RGBA32_SINT => 2,
+                        _ => 0,
                     };
+                    let vals = clear_words(view_format, type_off, colour);
                     let z_param = if kind == crate::metal::texture::kind::THREE {
                         u64::from(slice_count) | (u64::from(first) << 32)
                     } else {
@@ -5249,7 +5271,7 @@ mod tests {
             flags: RootLayout::flags_for(true),
         };
         let container = with_root_signature(ROOT_VIEW, &layout.serialize()).expect("container");
-        let pipeline = match m.compute_pipeline(&container) {
+        let pipeline = match m.compute_pipeline(&container, false) {
             Ok(p) => p,
             Err(e) if e.contains("MACBOX_MSC_LIB") => {
                 println!("SKIPPED {name}: {e}");
@@ -5451,6 +5473,32 @@ mod tests {
         assert!(transition_needs_compute_barrier(0x0040_0000, 0x40));
         // RENDER_TARGET (0x4) -> PIXEL_SHADER_RESOURCE (0x80) does not need a compute barrier
         assert!(!transition_needs_compute_barrier(0x4, 0x80));
+    }
+
+    #[test]
+    fn partial_clears_of_integer_views_take_the_closest_value_in_each_channel() {
+        use crate::metal::format::mtl;
+        assert_eq!(clear_words(mtl::RGBA8_UINT, 1, [300.0, 1.5, -1.0, f32::INFINITY]), [255, 2, 0, 255]);
+        assert_eq!(clear_words(mtl::RGBA8_SINT, 2, [-1.0, 200.0, -200.0, 1.5]), [-1i32 as u32, 127, -128i32 as u32, 2]);
+        assert_eq!(clear_words(mtl::RGB10A2_UINT, 1, [2000.0, 0.5, 2.5, 7.0]), [1023, 0, 2, 3]);
+        assert_eq!(clear_words(mtl::RG16_SINT, 2, [-40000.0, 40000.0, -1.5, 0.0]), [-32768i32 as u32, 32767, -2i32 as u32, 0]);
+        assert_eq!(clear_words(mtl::R32_UINT, 1, [f32::INFINITY, f32::NAN, 2.5, 0.0]), [u32::MAX, 0, 2, 0]);
+        assert_eq!(
+            clear_words(mtl::RGBA32_SINT, 2, [f32::NAN, f32::NEG_INFINITY, f32::INFINITY, -2.5]),
+            [0, i32::MIN as u32, i32::MAX as u32, -2i32 as u32]
+        );
+        // Float formats keep the float's bits.
+        assert_eq!(clear_words(mtl::RGBA16_FLOAT, 0, [1.0, -0.5, 2.5, 0.0]), [1.0f32, -0.5, 2.5, 0.0].map(f32::to_bits));
+        // Every integer view format's channel widths.
+        let eight = [mtl::R8_UINT, mtl::RG8_UINT, mtl::RGBA8_UINT, mtl::R8_SINT, mtl::RG8_SINT, mtl::RGBA8_SINT];
+        let sixteen = [mtl::R16_UINT, mtl::RG16_UINT, mtl::RGBA16_UINT, mtl::R16_SINT, mtl::RG16_SINT, mtl::RGBA16_SINT];
+        let thirty_two = [mtl::R32_UINT, mtl::RG32_UINT, mtl::RGBA32_UINT, mtl::R32_SINT, mtl::RG32_SINT, mtl::RGBA32_SINT];
+        for (formats, bits) in [(&eight, 8), (&sixteen, 16), (&thirty_two, 32)] {
+            for &f in formats {
+                assert_eq!(integer_channel_bits(f), [bits; 4], "format {f}");
+            }
+        }
+        assert_eq!(integer_channel_bits(mtl::RGB10A2_UINT), [10, 10, 10, 2]);
     }
 }
 

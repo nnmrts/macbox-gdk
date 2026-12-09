@@ -15,8 +15,8 @@
 //! (`super::pages`), which wraps enter as they come and go.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use super::Handle;
 
@@ -55,8 +55,9 @@ fn next_wrap_id() -> u64 {
 static WRAPS: RwLock<BTreeMap<usize, Wrap>> = RwLock::new(BTreeMap::new());
 /// CPU-only committed title ranges (`flags & 3 == 1` or `PAGE_GRAPHICS_NOACCESS`)
 /// held back from eager `newBufferWithBytesNoCopy` wiring until GPU work actually
-/// touches them (`MACBOX_METAL_LAZY_CPU_WRAPS=1`, default on).
-static DEFERRED_WRAPS: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
+/// touches them (`MACBOX_METAL_LAZY_CPU_WRAPS=1`, default on). Each entry stores
+/// `(len, mlocked)`.
+static DEFERRED_WRAPS: RwLock<BTreeMap<usize, (usize, bool)>> = RwLock::new(BTreeMap::new());
 static DEFERRED_COUNT: AtomicU64 = AtomicU64::new(0);
 static DEFERRED_PROMOTED: AtomicU64 = AtomicU64::new(0);
 
@@ -72,10 +73,24 @@ fn lazy_cpu_wraps() -> bool {
     })
 }
 
-fn remove_deferred_in(map: &mut BTreeMap<usize, usize>, at: usize, len: usize) {
+fn mlock_xmem() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MACBOX_MLOCK_XMEM")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+        if on {
+            tracing::info!(
+                "MACBOX_MLOCK_XMEM=1: wiring deferred CPU-only XMem commits with mlock (headroom-capped)"
+            );
+        }
+        on
+    })
+}
+
+fn remove_deferred_in(map: &mut BTreeMap<usize, (usize, bool)>, at: usize, len: usize) -> Vec<(usize, usize)> {
     let end = at.saturating_add(len.max(1));
     let mut keys = Vec::new();
-    if let Some((&s, &l)) = map.range(..at).next_back()
+    if let Some((&s, &(l, _))) = map.range(..at).next_back()
         && s.saturating_add(l) > at
     {
         keys.push(s);
@@ -83,41 +98,92 @@ fn remove_deferred_in(map: &mut BTreeMap<usize, usize>, at: usize, len: usize) {
     for (&s, _) in map.range(at..end) {
         keys.push(s);
     }
+    let mut to_unlock = Vec::new();
     for k in keys {
-        map.remove(&k);
+        if let Some((l, true)) = map.remove(&k) {
+            to_unlock.push((k, l));
+        }
     }
     DEFERRED_COUNT.store(map.len() as u64, Ordering::Relaxed);
+    to_unlock
 }
 
-fn take_deferred_covering(va: usize) -> Option<(usize, usize)> {
+fn take_deferred_covering(va: usize) -> Option<(usize, usize, bool)> {
     if DEFERRED_COUNT.load(Ordering::Relaxed) == 0 {
         return None;
     }
+    let chunk = split_chunk_bytes();
     let mut map = DEFERRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
-    let (&s, &l) = map.range(..=va).next_back()?;
-    if va < s.saturating_add(l) {
+    let (&s, &(l, locked)) = map.range(..=va).next_back()?;
+    let end = s.saturating_add(l);
+    if va < end {
         map.remove(&s);
+        // When `MACBOX_SPLIT_WRAPS_MB` is enabled and the deferred commit is larger
+        // than one chunk (and 64 KiB aligned), promote only the aligned chunk
+        // containing `va` and leave untouched prefix/suffix slices deferred so
+        // they stay out of Metal's wired residency set.
+        if chunk > 0 && l > chunk && (s & 0xFFFF) == 0 && (l & 0xFFFF) == 0 {
+            let rel = (va - s) & !(chunk - 1);
+            let cs = s.saturating_add(rel);
+            let ce = cs.saturating_add(chunk).min(end);
+            if cs > s {
+                map.insert(s, (cs - s, locked));
+            }
+            if ce < end {
+                map.insert(ce, (end - ce, locked));
+            }
+            DEFERRED_COUNT.store(map.len() as u64, Ordering::Relaxed);
+            return Some((cs, ce - cs, locked));
+        }
         DEFERRED_COUNT.store(map.len() as u64, Ordering::Relaxed);
-        Some((s, l))
+        Some((s, l, locked))
     } else {
         None
     }
 }
 
 /// Records a CPU-only committed range `[at, at + len)` without wiring it into
-/// Metal unless GPU work actually translates an address inside it.
+/// Metal unless GPU work actually translates an address inside it. When
+/// `MACBOX_MLOCK_XMEM=1`, pins the range in wired physical RAM via `mlock`
+/// (subject to the bridge's host headroom cap) so macOS cannot compress or
+/// swap it.
 pub(crate) fn defer_wrap(at: usize, len: usize) {
-    if super::metal().is_none() || len == 0 {
+    let Some(m) = super::metal() else {
+        return;
+    };
+    if len == 0 {
         return;
     }
     if !lazy_cpu_wraps() {
         wrap(at, len);
         return;
     }
-    let mut map = DEFERRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
-    remove_deferred_in(&mut map, at, len);
-    map.insert(at, len);
-    DEFERRED_COUNT.store(map.len() as u64, Ordering::Relaxed);
+    let to_unlock = {
+        let mut map = DEFERRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        let removed = remove_deferred_in(&mut map, at, len);
+        map.insert(at, (len, false));
+        DEFERRED_COUNT.store(map.len() as u64, Ordering::Relaxed);
+        removed
+    };
+    for (s, l) in to_unlock {
+        m.munlock_range(s, l);
+    }
+    if mlock_xmem() && m.mlock_range(at, len) {
+        let still_present = {
+            let mut map = DEFERRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = map.get_mut(&at)
+                && entry.0 == len
+            {
+                entry.1 = true;
+                true
+            } else {
+                false
+            }
+        };
+        if !still_present {
+            m.munlock_range(at, len);
+        }
+    }
 }
 /// Ranges asked for that ran past their wrap, and lookups that found none.
 static CROSSINGS: AtomicU64 = AtomicU64::new(0);
@@ -445,6 +511,9 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
     }
     if let Some(p) = found {
         collect(p.handle, p.wrap_id);
+        // A root view's reads have no known end: mark its first page and ensure residency.
+        note_page_used(va, 1);
+        ensure_resident(p.handle);
     }
     found
 }
@@ -644,6 +713,10 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
 ///    for at least 4 frames (owned) or 30 frames (virtual).
 /// 2. Cold owned spans unused for at least `min_age` frames when total
 ///    remaining owned spans exceed `owned_bytes_limit` or `owned_count_limit`.
+///
+/// `is_pinned` names spans a live descriptor still uses. They are never
+/// picked, so they cannot spend `max_evict` on calls that cannot evict them.
+/// They still count as live owned bytes and entries.
 fn select_evictable_spans(
     entries: &[(usize, usize, bool, u64)],
     frame: u64,
@@ -651,6 +724,7 @@ fn select_evictable_spans(
     owned_bytes_limit: u64,
     owned_count_limit: usize,
     max_evict: usize,
+    is_pinned: &mut dyn FnMut(usize, usize) -> bool,
 ) -> Vec<(usize, usize)> {
     if entries.is_empty() || max_evict == 0 {
         return Vec::new();
@@ -664,12 +738,11 @@ fn select_evictable_spans(
     for &(s, l, owned, last_used) in &sorted {
         let end = s.saturating_add(l);
         let age = frame.saturating_sub(last_used);
-        if end <= max_end && age >= if owned { 4 } else { 30 } {
-            if out.len() < max_evict {
-                out.push((s, l));
-                continue;
-            }
-        } else if end > max_end {
+        if end <= max_end && age >= if owned { 4 } else { 30 } && out.len() < max_evict && !is_pinned(s, l) {
+            out.push((s, l));
+            continue;
+        }
+        if end > max_end {
             max_end = end;
         }
         if owned {
@@ -684,7 +757,7 @@ fn select_evictable_spans(
             if out.len() >= max_evict || (owned_bytes <= owned_bytes_limit && rem_count <= owned_count_limit) {
                 break;
             }
-            if frame.saturating_sub(lu) >= min_age {
+            if frame.saturating_sub(lu) >= min_age && !is_pinned(s, l) {
                 out.push((s, l));
                 owned_bytes = owned_bytes.saturating_sub(l as u64);
                 rem_count -= 1;
@@ -718,13 +791,15 @@ fn evict_cold_spans(frame: u64) {
             .map(|(&(s, l), w)| (s, l, w.owned, w.last_used.load(Ordering::Relaxed), w.wrap_id))
             .collect()
     };
-    let mut unpinned: Vec<(usize, usize, bool, u64)> = Vec::with_capacity(raw_snap.len());
+    let mut snap: Vec<(usize, usize, bool, u64)> = Vec::with_capacity(raw_snap.len());
+    let mut pinned: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
     for (s, l, owned, lu, wid) in raw_snap {
-        if !crate::descriptor::metal::has_live_uses(wid) {
-            unpinned.push((s, l, owned, lu));
+        if crate::descriptor::metal::has_live_uses(wid) {
+            pinned.insert((s, l));
         }
+        snap.push((s, l, owned, lu));
     }
-    let owned_cnt = unpinned.iter().filter(|x| x.2).count();
+    let owned_cnt = snap.iter().filter(|x| x.2).count();
     let min_age = if low_mem || pressure {
         15
     } else if owned_cnt > 128 {
@@ -732,13 +807,15 @@ fn evict_cold_spans(frame: u64) {
     } else {
         60
     };
+    let mut is_pinned = |s: usize, l: usize| pinned.contains(&(s, l));
     let candidates = select_evictable_spans(
-        &unpinned,
+        &snap,
         frame,
         min_age,
         OWNED_BYTES_LIMIT,
         OWNED_COUNT_LIMIT,
         MAX_EVICT,
+        &mut is_pinned,
     );
     if candidates.is_empty() {
         return;
@@ -962,6 +1039,8 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
         None
     }) {
         collect(hit.handle, hit.wrap_id);
+        note_page_used(va, len);
+        ensure_resident(hit.handle);
         return Some((hit, is_single));
     }
     let mut map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -969,9 +1048,12 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
     // If the address lies in a deferred CPU-only commit, promote and wrap it on demand.
     if place.is_none() && DEFERRED_COUNT.load(Ordering::Relaxed) > 0 {
         drop(map);
-        if let Some((ds, dl)) = take_deferred_covering(va as usize) {
+        if let Some((ds, dl, locked)) = take_deferred_covering(va as usize) {
             DEFERRED_PROMOTED.fetch_add(1, Ordering::Relaxed);
             wrap(ds, dl);
+            if locked && let Some(m) = super::metal() {
+                m.munlock_range(ds, dl);
+            }
         }
         map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
         place = find(&map, va as usize);
@@ -986,9 +1068,12 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
             None if DEFERRED_COUNT.load(Ordering::Relaxed) > 0 => {
                 let next_va = (va as usize).saturating_add(p.left);
                 drop(map);
-                if let Some((ds, dl)) = take_deferred_covering(next_va) {
+                if let Some((ds, dl, locked)) = take_deferred_covering(next_va) {
                     DEFERRED_PROMOTED.fetch_add(1, Ordering::Relaxed);
                     wrap(ds, dl);
+                    if locked && let Some(m) = super::metal() {
+                        m.munlock_range(ds, dl);
+                    }
                     map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
                     match span(&map, va as usize, len as usize) {
                         Some(span) => {
@@ -1022,6 +1107,8 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
     };
     if let Some(p) = found {
         collect(p.handle, p.wrap_id);
+        note_page_used(va, len);
+        ensure_resident(p.handle);
         if (p.left as u64) >= len && p.wrap_offset <= va && p.wrap_offset <= p.offset && p.wrap_offset <= p.gpu {
             WRAP_CACHE.with(|c| {
                 let mut c = c.borrow_mut();
@@ -1339,10 +1426,217 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
     }
 }
 
+/// Chunk size (in bytes) for splitting large title commits into independently
+/// resident wraps (`MACBOX_SPLIT_WRAPS_MB=<MiB>`, default `0` = whole commit).
+fn split_chunk_bytes() -> usize {
+    static CHUNK: OnceLock<usize> = OnceLock::new();
+    *CHUNK.get_or_init(|| {
+        let mb = std::env::var("MACBOX_SPLIT_WRAPS_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        if mb == 0 {
+            return 0;
+        }
+        let bytes = (mb.min(512) << 20).next_power_of_two() & !0xFFFF;
+        tracing::info!(
+            mb = bytes >> 20,
+            "MACBOX_SPLIT_WRAPS_MB: splitting large title commits into independent wraps"
+        );
+        bytes
+    })
+}
+
+/// Large commits split into `split_chunk_bytes()` pieces, keyed by start VA ->
+/// total commit length, so `unwrap(at, 0)` releases every chunk.
+static SPLITS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+/// Effective length covered by `unwrap(at, len)`: `len == 0` covers all chunks
+/// if `at` was split, otherwise the single wrap starting at `at`.
+fn unwrap_len(map: &BTreeMap<usize, Wrap>, at: usize, len: usize) -> usize {
+    let mut splits = SPLITS.lock().unwrap_or_else(|e| e.into_inner());
+    if len == 0 {
+        if let Some(whole) = splits.remove(&at) {
+            return whole;
+        }
+        return map.get(&at).map_or(1, |w| w.len);
+    }
+    // Partial or full explicit-length unwrap: trim or remove any overlapping split record.
+    if let Some(whole) = splits.remove(&at)
+        && len < whole
+    {
+        splits.insert(at.saturating_add(len), whole - len);
+    }
+    len
+}
+
+/// Per-64 KiB page last-used frame stamp for `MACBOX_COLD_UNRESIDENT`.
+const USE_SLOTS: usize = 65536;
+static PAGE_USED: [AtomicU32; USE_SLOTS] = [const { AtomicU32::new(0) }; USE_SLOTS];
+
+#[inline]
+fn note_page_used(va: u64, len: u64) {
+    if !cold_unresident_enabled() {
+        return;
+    }
+    let stamp = (crate::frame::current() as u32).max(1);
+    let first = va >> 16;
+    let last = va.saturating_add(len.max(1) - 1) >> 16;
+    for page in first..=last.min(first.saturating_add(4095)) {
+        PAGE_USED[page as usize & (USE_SLOTS - 1)].store(stamp, Ordering::Relaxed);
+    }
+}
+
+/// Wraps temporarily removed from Metal's residency set (`MACBOX_COLD_UNRESIDENT=1`)
+/// so macOS can compress/reclaim untouched title memory on tight-RAM hosts.
+static COLD_OUT: Mutex<Option<std::collections::HashMap<Handle, usize>>> = Mutex::new(None);
+static COLD_OUT_COUNT: AtomicUsize = AtomicUsize::new(0);
+static COLD_BACK: AtomicU64 = AtomicU64::new(0);
+const COLD_FRAMES: u32 = 1200;
+const COLD_MIN_LEN: usize = 4 << 20;
+
+fn cold_unresident_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MACBOX_COLD_UNRESIDENT").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                cold_frames = COLD_FRAMES,
+                min_mib = COLD_MIN_LEN >> 20,
+                "MACBOX_COLD_UNRESIDENT=1: removing cold title wraps from Metal residency set"
+            );
+        }
+        on
+    })
+}
+
+#[inline]
+fn ensure_resident(handle: Handle) {
+    if COLD_OUT_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let was_out = COLD_OUT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|m| m.remove(&handle))
+        .is_some();
+    if was_out {
+        COLD_OUT_COUNT.fetch_sub(1, Ordering::Relaxed);
+        COLD_BACK.fetch_add(1, Ordering::Relaxed);
+        if let Some(m) = super::metal() {
+            m.set_resident(handle, true);
+        }
+    }
+}
+
+/// Removes owned wraps `>= COLD_MIN_LEN` whose pages and wrap metadata have
+/// been idle for `>= COLD_FRAMES` and have no live descriptor-heap uses from
+/// Metal's residency set, allowing macOS to compress/reclaim them.
+fn cold_unresident_pass(frame: u64) {
+    if !cold_unresident_enabled() || frame < u64::from(COLD_FRAMES) {
+        return;
+    }
+    let Some(m) = super::metal() else { return };
+    let now = frame as u32;
+    let raw_candidates: Vec<(usize, usize, Handle, u64)> = {
+        let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+        let mut cands = Vec::new();
+        for (&start, w) in map.iter() {
+            if !w.owned || w.len < COLD_MIN_LEN {
+                continue;
+            }
+            if frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) < u64::from(COLD_FRAMES) {
+                continue;
+            }
+            let first = start >> 16;
+            let last = (start.saturating_add(w.len).saturating_add(0xFFFF)) >> 16;
+            let mut any_hot = false;
+            for page in first..last {
+                let at = PAGE_USED[page & (USE_SLOTS - 1)].load(Ordering::Relaxed);
+                if at != 0 && now.saturating_sub(at) < COLD_FRAMES {
+                    any_hot = true;
+                    break;
+                }
+            }
+            if !any_hot {
+                cands.push((start, w.len, w.handle, w.wrap_id));
+            }
+        }
+        cands
+    };
+    if raw_candidates.is_empty() {
+        return;
+    }
+    // Filter out wraps still referenced by live descriptor slots or pinned in
+    // in-flight / cached command-list segments outside `WRAPS` lock.
+    let eligible: Vec<(usize, usize, Handle)> = {
+        let pin_state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        raw_candidates
+            .into_iter()
+            .filter(|&(_, _, h, wid)| {
+                !pin_state.as_ref().is_some_and(|s| s.counts.contains_key(&h))
+                    && !crate::descriptor::metal::has_live_uses(wid)
+            })
+            .map(|(s, l, h, _)| (s, l, h))
+            .collect()
+    };
+    if eligible.is_empty() {
+        return;
+    }
+    let mut added = 0usize;
+    let (out_len, out_bytes) = {
+        // Re-verify under `WRAPS.read()` so `unwrap` cannot concurrently bury `h`.
+        let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+        let pin_state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = COLD_OUT.lock().unwrap_or_else(|e| e.into_inner());
+        let out = guard.get_or_insert_with(std::collections::HashMap::new);
+        for (start, len, h) in eligible {
+            let still_cold = !pin_state.as_ref().is_some_and(|s| s.counts.contains_key(&h))
+                && map.get(&start).is_some_and(|w| {
+                    w.handle == h && frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) >= u64::from(COLD_FRAMES)
+                });
+            if still_cold && out.insert(h, len).is_none() {
+                COLD_OUT_COUNT.fetch_add(1, Ordering::Relaxed);
+                m.set_resident(h, false);
+                added += 1;
+            }
+        }
+        (out.len(), out.values().sum::<usize>())
+    };
+    static BACK_SEEN: AtomicU64 = AtomicU64::new(0);
+    let back = COLD_BACK.load(Ordering::Relaxed);
+    if added > 0 || BACK_SEEN.swap(back, Ordering::Relaxed) != back {
+        tracing::info!(
+            out = out_len,
+            out_mib = out_bytes >> 20,
+            back,
+            "metal: cold title wraps out of the residency set"
+        );
+    }
+}
+
 /// Wraps `len` bytes of committed memory at `at` (page-aligned), unless a
 /// wrap already starts there with that length. Ranges overlapping older
 /// wraps replace them (the memory was released and committed again).
 pub(crate) fn wrap(at: usize, len: usize) {
+    let chunk = split_chunk_bytes();
+    if chunk > 0 && len > chunk && (at & 0xFFFF) == 0 && (len & 0xFFFF) == 0 {
+        SPLITS.lock().unwrap_or_else(|e| e.into_inner()).insert(at, len);
+        let mut a = at;
+        let end = at.saturating_add(len);
+        while a < end {
+            let l = chunk.min(end - a);
+            wrap_one(a, l);
+            a += l;
+        }
+        return;
+    }
+    SPLITS.lock().unwrap_or_else(|e| e.into_inner()).remove(&at);
+    wrap_one(at, len);
+}
+
+fn wrap_one(at: usize, len: usize) {
     let Some(m) = super::metal() else { return };
     if len == 0 {
         return;
@@ -1544,6 +1838,16 @@ pub(crate) fn bury_view(handle: super::Handle) {
 
 /// Releases a wrap or span once no list may still name it.
 fn bury_wrap(w: &Wrap) {
+    if COLD_OUT_COUNT.load(Ordering::Relaxed) > 0
+        && COLD_OUT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|m| m.remove(&w.handle))
+            .is_some()
+    {
+        COLD_OUT_COUNT.fetch_sub(1, Ordering::Relaxed);
+    }
     bury(w.handle);
 }
 
@@ -1572,6 +1876,10 @@ pub(crate) struct Pins {
     /// Unique `wrap_id`s of every wrap/span translated into this segment,
     /// checked against [`REMOVED_RING`] in [`segment_valid`].
     wrap_ids: std::collections::HashSet<u64>,
+    /// 1-entry MRU skipping both `HashSet::insert`s on repeated translations
+    /// hitting the same wrap.
+    last_handle: super::Handle,
+    last_wrap_id: u64,
     /// True if any `translate` / `translate_root_view` missed or crossed a gap
     /// during this `collecting` scope.
     pub(crate) had_miss: bool,
@@ -1722,6 +2030,11 @@ fn note_short_root(end: usize) {
 fn collect(handle: super::Handle, wrap_id: u64) {
     SINK.with(|s| {
         if let Some(pins) = s.borrow_mut().as_mut() {
+            if pins.last_handle == handle && pins.last_wrap_id == wrap_id {
+                return;
+            }
+            pins.last_handle = handle;
+            pins.last_wrap_id = wrap_id;
             if wrap_id != 0 {
                 pins.wrap_ids.insert(wrap_id);
             }
@@ -1885,6 +2198,9 @@ fn start_reap_worker() {
                 if phase == 20 {
                     crate::descriptor::metal::evict_unused_typed(frame);
                 }
+                if frame.is_multiple_of(60) {
+                    cold_unresident_pass(frame);
+                }
                 if frame.is_multiple_of(4) && has_buried_pins() {
                     crate::list::metal::release_buried_segment_pins();
                 }
@@ -2000,17 +2316,22 @@ fn finish_removed(removed: Removed) {
 }
 
 pub(crate) fn unwrap(at: usize, len: usize) {
-    if super::metal().is_none() {
+    let Some(m) = super::metal() else {
         return;
-    }
+    };
     if DEFERRED_COUNT.load(Ordering::Relaxed) > 0 {
-        let mut d = DEFERRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
-        remove_deferred_in(&mut d, at, len);
+        let to_unlock = {
+            let mut d = DEFERRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
+            remove_deferred_in(&mut d, at, len)
+        };
+        for (s, l) in to_unlock {
+            m.munlock_range(s, l);
+        }
     }
     let removed = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
-        let len = if len == 0 { map.get(&at).map_or(1, |w| w.len) } else { len };
+        let len = unwrap_len(&map, at, len);
         remove_in(&mut map, at, len)
     };
     if !removed.is_empty() {
@@ -2082,7 +2403,7 @@ pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
     let removed = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
-        let len = if len == 0 { map.get(&at).map_or(1, |w| w.len) } else { len };
+        let len = unwrap_len(&map, at, len);
         remove_in(&mut map, at, len)
     };
     finish_deferred_removed(removed)
@@ -2103,6 +2424,14 @@ pub(crate) fn unwrap_deferred_batch(ranges: &[(usize, usize)]) -> Option<u64> {
     let intervals = coalesce_ranges(ranges);
     if intervals.is_empty() {
         return None;
+    }
+    {
+        let mut splits = SPLITS.lock().unwrap_or_else(|e| e.into_inner());
+        if !splits.is_empty() {
+            for &(s, e) in &intervals {
+                splits.retain(|&k, _| k < s || k >= e);
+            }
+        }
     }
     let removed = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
@@ -2251,15 +2580,39 @@ pub(crate) fn wrapped_spans_in(lo: usize, hi: usize) -> Vec<(usize, usize)> {
     out
 }
 
+/// Frames since last use that split [`age_buckets`]: up to 60, 300 and
+/// 1800, then older.
+const AGE_EDGES: [u64; 3] = [60, 300, 1800];
+
+/// Bytes of `(age in frames, len)` entries by [`AGE_EDGES`].
+fn age_buckets(entries: &[(u64, u64)]) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    for &(age, len) in entries {
+        let k = AGE_EDGES.iter().position(|&edge| age <= edge).unwrap_or(AGE_EDGES.len());
+        out[k] += len;
+    }
+    out
+}
+
 /// Diagnostic breakdown of `WRAPS` and `SPANS` (called only when `MACBOX_METAL_STATS` is set).
+///
+/// `wrap_age` splits the resident owned wraps and spans (the residency
+/// set's `w=`) by frames since MacBox last handed them to GPU work, and
+/// `idle300_nouse` is the part idle over 300 frames that no live
+/// descriptor-heap slot points into either: what dropping idle wraps from
+/// the residency set could save.
 pub(crate) fn debug_stats() -> String {
     let (mut wo_c, mut wo_b, mut ws_c, mut ws_b) = (0u64, 0u64, 0u64, 0u64);
+    let now = crate::frame::current();
+    // Owned wraps and spans: (age, len, wrap id).
+    let mut owned: Vec<(u64, u64, u64)> = Vec::new();
     {
         let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
         for w in map.values() {
             if w.owned {
                 wo_c += 1;
                 wo_b += w.len as u64;
+                owned.push((now.saturating_sub(w.last_used.load(Ordering::Relaxed)), w.len as u64, w.wrap_id));
             } else {
                 ws_c += 1;
                 ws_b += w.len as u64;
@@ -2267,10 +2620,12 @@ pub(crate) fn debug_stats() -> String {
         }
     }
     let (mut sr_c, mut sr_b, mut sr_hot, mut sb_c, mut sb_b, mut sv_c) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
-    let now = crate::frame::current();
     {
         let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
         for w in spans.values() {
+            if w.owned {
+                owned.push((now.saturating_sub(w.last_used.load(Ordering::Relaxed)), w.len as u64, w.wrap_id));
+            }
             if !w.owned {
                 sv_c += 1;
             } else if w.id.is_some() {
@@ -2290,15 +2645,30 @@ pub(crate) fn debug_stats() -> String {
         state.as_ref().map_or((0, 0), |s| (s.counts.len(), s.buried.len()))
     };
     let grave_cnt = GRAVE.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let ages = age_buckets(&owned.iter().map(|&(age, len, _)| (age, len)).collect::<Vec<_>>());
+    // Outside the wrap locks: `has_live_uses` takes the descriptor locks.
+    let idle_unused: u64 = owned
+        .iter()
+        .filter(|&&(age, _, id)| age > AGE_EDGES[1] && !crate::descriptor::metal::has_live_uses(id))
+        .map(|&(_, len, _)| len)
+        .sum();
     format!(
-        "wraps_own={wo_c}({}M) wraps_slice={ws_c}({}M) spans_root={sr_c}({}M hot10={sr_hot}) spans_buf={sb_c}({}M) spans_virt={sv_c} pin={pin_cnt}(buried={pin_buried}) grave={grave_cnt}",
-        wo_b >> 20, ws_b >> 20, sr_b >> 20, sb_b >> 20
+        "wraps_own={wo_c}({}M) wraps_slice={ws_c}({}M) spans_root={sr_c}({}M hot10={sr_hot}) spans_buf={sb_c}({}M) spans_virt={sv_c} pin={pin_cnt}(buried={pin_buried}) grave={grave_cnt} wrap_age=(<=60:{}M <=300:{}M <=1800:{}M older:{}M idle300_nouse={}M)",
+        wo_b >> 20, ws_b >> 20, sr_b >> 20, sb_b >> 20,
+        ages[0] >> 20, ages[1] >> 20, ages[2] >> 20, ages[3] >> 20, idle_unused >> 20
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrap_ages_split_at_60_300_and_1800_frames() {
+        let entries = [(0, 1), (60, 2), (61, 4), (300, 8), (301, 16), (1800, 32), (1801, 64), (u64::MAX, 128)];
+        assert_eq!(age_buckets(&entries), [3, 12, 48, 192]);
+        assert_eq!(age_buckets(&[]), [0; 4]);
+    }
 
     #[test]
     fn neighbours_of_an_unwrapped_address_are_the_closest_wraps_either_side() {
@@ -2576,8 +2946,24 @@ mod tests {
             (0x20_0000, 0x2000, true, 15),
             (0x30_0000, 0x2000, true, 195), // fresh (< min_age 180) -> keep
         ];
-        let picked = select_evictable_spans(&entries, 200, 180, 0x5000, 10, 64);
+        let picked = select_evictable_spans(&entries, 200, 180, 0x5000, 10, 64, &mut |_, _| false);
         assert_eq!(picked, vec![(0x1000, 0x2000), (0x3000, 0x1000), (0x10_0000, 0x2000), (0x20_0000, 0x2000)]);
+    }
+
+    #[test]
+    fn select_evictable_spans_pinned_spans_do_not_use_the_eviction_quota() {
+        // Enclosing fresh owned span, so the 300 spans below are subsumed by it.
+        let mut entries = vec![(0x1000, 0x100_0000, true, 199)];
+        // 300 old subsumed owned spans, all named by a live descriptor.
+        let pinned_range = 0x1100..=0x1000 + 300 * 0x100;
+        for i in 1..=300 {
+            entries.push((0x1000 + i * 0x100, 0x100, true, 10));
+        }
+        // One old standalone owned span; owned bytes exceed the limit only because of it.
+        entries.push((0x2000_0000, 0x2000, true, 10));
+        // Quota 64: before the fix the 300 pinned spans filled it and the cold span was never picked.
+        let picked = select_evictable_spans(&entries, 200, 180, 0x1000, 0, 64, &mut |s, _| pinned_range.contains(&s));
+        assert_eq!(picked, vec![(0x2000_0000, 0x2000)]);
     }
 
     #[test]

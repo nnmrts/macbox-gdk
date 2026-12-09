@@ -1041,10 +1041,11 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         // SAFETY: the caller of `save_on_crash` named readable memory.
         let bytes = unsafe { std::slice::from_raw_parts(*address as *const u8, *len) };
         let saved = std::fs::write(file, bytes);
-        eprintln!(
-            "  saved {address:#x}+{len:#x} to {} ({saved:?})",
+        let msg = format!(
+            "  saved {address:#x}+{len:#x} to {} ({saved:?})\n",
             file.display()
         );
+        write_raw_stderr(msg.as_bytes());
     }
 }
 

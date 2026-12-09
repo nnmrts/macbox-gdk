@@ -120,6 +120,11 @@ pub(crate) struct MetalTexture {
     last_used: AtomicU64,
     /// Estimated GPU memory footprint in bytes (for cache budgeting).
     est_bytes: u64,
+    /// For a target, the bytes of title memory it takes from `memory`, by
+    /// its console layout (`crate::resource::title_bytes`; the estimate
+    /// where no layout is known): what `evict_unused` takes a newer target
+    /// to have overwritten. 0 for other textures.
+    title_bytes: u64,
     /// The write watch on its memory, attached lazily while viewed (detached
     /// when `live_slots == 0` or `gpu_written` so dead textures leave `GUARDS`).
     tracked: Mutex<Option<crate::watch::Tracked>>,
@@ -171,9 +176,15 @@ const MAX_DEPTH_TWIN_POOL: usize = 64;
 impl Drop for MetalTexture {
     fn drop(&mut self) {
         if let Some(Some(twin)) = self.twin.take() {
+            let ws = super::working_set();
+            let cap = if (ws > 0 && ws <= (12 << 30)) || under_memory_pressure() {
+                4
+            } else {
+                MAX_DEPTH_TWIN_POOL
+            };
             if let Ok(mut pool) = DEPTH_TWIN_POOL.lock() {
                 for plane in twin.planes {
-                    if pool.len() < MAX_DEPTH_TWIN_POOL && Arc::strong_count(&plane) == 1 {
+                    if pool.len() < cap && Arc::strong_count(&plane) == 1 {
                         pool.push(plane);
                     }
                 }
@@ -267,12 +278,13 @@ fn drain_pending_detach(max: usize) -> Vec<crate::watch::Tracked> {
     q.drain(..n).collect()
 }
 
-/// Cached total estimated bytes of non-target textures in `TEXTURES` (updated
-/// on insert/evict/forget) for O(1) memory-pressure checks in `reap`.
+/// Cached total estimated bytes of textures (including targets) in `TEXTURES`
+/// (updated on insert/evict/forget) for O(1) memory-pressure checks in `reap`.
 static TOTAL_TEX_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// True when wrapped title memory plus cached textures approach the host GPU's
-/// recommended working set (`>= 70%`), triggering frequent unused-texture eviction.
+/// recommended working set (`>= 45%` on `<= 12 GiB` working sets / 16-18 GiB
+/// Macs, `>= 58%` on larger hosts), triggering frequent unused-texture eviction.
 pub(crate) fn under_memory_pressure() -> bool {
     let ws = super::working_set();
     if ws == 0 {
@@ -280,11 +292,103 @@ pub(crate) fn under_memory_pressure() -> bool {
     }
     let (wrapped, ..) = super::memory::counts();
     let tex = TOTAL_TEX_BYTES.load(Ordering::Relaxed);
-    wrapped.saturating_add(tex) >= ws.saturating_mul(58) / 100
+    let pct = if ws <= (12 << 30) { 45 } else { 58 };
+    wrapped.saturating_add(tex) >= ws.saturating_mul(pct) / 100
+}
+
+/// A render target as `evict_unused` sees it in its pass over the textures.
+struct TargetSeen {
+    /// The frame it was last looked up or bound in.
+    last_used: u64,
+    /// Where its title memory starts (0: it has none of its own).
+    memory: usize,
+    /// Its GPU memory by the budget's estimate.
+    est_bytes: u64,
+    /// The descriptor slots that name it.
+    live_slots: usize,
+    /// Its bytes of title memory ([`MetalTexture::title_bytes`]).
+    title_bytes: u64,
+}
+
+impl TargetSeen {
+    /// Target `t`, with its frame of last use and its slot count as read.
+    fn of(t: &MetalTexture, last_used: u64, live_slots: usize) -> Self {
+        Self {
+            last_used,
+            memory: t.memory,
+            est_bytes: t.est_bytes,
+            live_slots,
+            title_bytes: t.title_bytes,
+        }
+    }
+}
+
+/// The render targets of `seen` that are safe to evict in frame `frame`, by
+/// index into `seen`:
+///
+/// 1. Unreferenced (`live_slots == 0`) targets older than `min_age`.
+/// 2. Aliased targets whose console memory `[memory, memory + title_bytes)`
+///    was physically overwritten by a newer target (`newer.last_used >
+///    last_used`) and untouched for `overwrite_age` frames (dead even if a
+///    stale bindless descriptor slot still names them).
+///
+/// The memory is the target's own in title memory
+/// ([`MetalTexture::title_bytes`]), not the estimate of its GPU memory:
+/// four bytes a texel are twice a 16-bit depth map's, and by that count a
+/// shadow map reaches into the map the title placed after it.
+fn target_candidates(
+    seen: &[TargetSeen],
+    frame: u64,
+    min_age: u64,
+    overwrite_age: u64,
+) -> Vec<usize> {
+    // Sort by console memory start for O(N log N) overlap detection.
+    let mut by_addr: Vec<(usize, usize, u64)> = seen
+        .iter()
+        .filter(|t| t.memory != 0 && t.title_bytes > 0)
+        .map(|t| {
+            (
+                t.memory,
+                t.memory.saturating_add(t.title_bytes as usize),
+                t.last_used,
+            )
+        })
+        .collect();
+    by_addr.sort_unstable_by_key(|&(s, _, _)| s);
+    let mut candidates = Vec::new();
+    for (i, t) in seen.iter().enumerate() {
+        let (lu, mem, sz) = (t.last_used, t.memory, t.title_bytes);
+        let age = frame.saturating_sub(lu);
+        if t.live_slots == 0 && age >= min_age {
+            candidates.push(i);
+            continue;
+        }
+        if mem != 0 && sz > 0 && age >= overwrite_age {
+            let end = mem.saturating_add(sz as usize);
+            // Check if any target starting before `end` overlaps `[mem, end)` with a newer `last_used`.
+            let upper = by_addr.partition_point(|&(s, _, _)| s < end);
+            let mut overwritten = false;
+            for &(os, oe, olu) in by_addr[..upper].iter().rev() {
+                if oe <= mem && os.saturating_add(64 << 20) < mem {
+                    break;
+                }
+                if os < end && oe > mem && olu > lu {
+                    overwritten = true;
+                    break;
+                }
+            }
+            if overwritten {
+                candidates.push(i);
+            }
+        }
+    }
+    candidates
 }
 
 /// Evicts cold, unreferenced non-target `MetalTexture`s (`live_slots == 0`) from
-/// `TEXTURES`, releasing their backing slots in `tex_heaps` back to Metal.
+/// `TEXTURES`, releasing their backing slots in `tex_heaps` back to Metal, and,
+/// once render targets are over their own budget, those [`target_candidates`]
+/// names, releasing theirs in `rt_heaps`.
 pub(crate) fn evict_unused(frame: u64) {
     // Size the texture cache budget from both the emulated console's memory
     // footprint and the host GPU's recommended working set: large enough to
@@ -300,17 +404,39 @@ pub(crate) fn evict_unused(frame: u64) {
     let low_mem = ws > 0 && ws <= (12 << 30);
     let mid_mem = ws > 0 && ws <= (20 << 30);
     let (unused_high, unused_low, total_high, hard_high, target_high) = if ws > 0 {
-        let uh = (ws / 16).clamp(128 << 20, if mid_mem { 256 << 20 } else { 512 << 20 });
+        let uh = if low_mem {
+            (ws / 32).clamp(64 << 20, 128 << 20)
+        } else {
+            (ws / 16).clamp(128 << 20, if mid_mem { 256 << 20 } else { 512 << 20 })
+        };
         let ul = uh / 2;
-        let th_floor = if low_mem { 384 << 20 } else { 512 << 20 };
+        let th_floor = if low_mem { 256 << 20 } else { 512 << 20 };
         let th = (console_ram / 4).min(ws / 6).clamp(th_floor, 2 << 30);
-        let hh = (ws / 4).clamp(if low_mem { 512 << 20 } else { 768 << 20 }, 3 << 30).max(th);
-        let rth = (ws / 16).clamp(if low_mem { 384 << 20 } else { 512 << 20 }, if mid_mem { 1024 << 20 } else { 1280 << 20 });
+        let hh = (ws / 4).clamp(if low_mem { 384 << 20 } else { 768 << 20 }, 3 << 30).max(th);
+        let rth = (ws / 16).clamp(if low_mem { 256 << 20 } else { 512 << 20 }, if mid_mem { 1024 << 20 } else { 1280 << 20 });
         (uh, ul, th, hh, rth)
     } else {
         let uh = (console_ram / 16).clamp(128 << 20, 512 << 20);
         let th = (console_ram / 4).clamp(512 << 20, 2 << 30);
         (uh, uh / 2, th, th.saturating_add(1 << 30), 1024 << 20)
+    };
+    // Optional explicit cap on cold unreferenced textures kept for reuse
+    // (`MACBOX_TEXTURE_UNUSED_MB=<MiB>`), also aging them out after 30 frames.
+    static UNUSED_CAP: OnceLock<u64> = OnceLock::new();
+    let unused_cap = *UNUSED_CAP.get_or_init(|| {
+        let mb = std::env::var("MACBOX_TEXTURE_UNUSED_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        if mb > 0 {
+            tracing::info!(mb, "MACBOX_TEXTURE_UNUSED_MB: capping unused texture cache");
+        }
+        mb << 20
+    });
+    let (unused_high, unused_low) = if unused_cap > 0 {
+        (unused_cap, unused_cap / 2)
+    } else {
+        (unused_high, unused_low)
     };
     let (live_b, unused_b, target_b, pressure, mut cands, mut target_cands) = {
         let (mut lb, mut ub, mut tb) = (0u64, 0u64, 0u64);
@@ -329,9 +455,21 @@ pub(crate) fn evict_unused(frame: u64) {
                 }
             }
         }
-        TOTAL_TEX_BYTES.store(lb.saturating_add(ub), Ordering::Relaxed);
+        TOTAL_TEX_BYTES.store(lb.saturating_add(ub).saturating_add(tb), Ordering::Relaxed);
         let pressure_pct = if mid_mem { 45 } else { 50 };
         let pressure = ws > 0 && wrapped_b.saturating_add(lb).saturating_add(ub).saturating_add(tb) >= ws.saturating_mul(pressure_pct) / 100;
+        if low_mem || pressure {
+            let drained: Vec<Arc<MetalTexture>> = {
+                let mut pool = DEPTH_TWIN_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                let keep = if pressure { 2 } else { 4 };
+                if pool.len() > keep {
+                    pool.drain(keep..).collect()
+                } else {
+                    Vec::new()
+                }
+            };
+            drop(drained);
+        }
         let over_hard = lb + ub > hard_high || pressure;
         let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(64 << 20) };
         let want_non_target = ub > unused_floor && (pressure || ub > unused_high || lb + ub > total_high);
@@ -339,7 +477,9 @@ pub(crate) fn evict_unused(frame: u64) {
         if !want_non_target && !want_target {
             return;
         }
-        let min_age: u64 = if pressure {
+        let min_age: u64 = if unused_cap > 0 {
+            30
+        } else if pressure {
             60
         } else if lb + ub > total_high {
             90
@@ -357,7 +497,9 @@ pub(crate) fn evict_unused(frame: u64) {
         };
         let overwrite_age: u64 = if target_heavy && pressure { 120 } else { 240 };
         let mut cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
-        let mut target_all: Vec<(u64, (MemoryKey, u64), usize, u64, usize)> = Vec::new();
+        // Each target seen, and its key.
+        let mut target_all: Vec<TargetSeen> = Vec::new();
+        let mut target_keys: Vec<(MemoryKey, u64)> = Vec::new();
         for shard in &TEXTURES {
             let map = shard.read().unwrap_or_else(|e| e.into_inner());
             let Some(m) = map.as_ref() else { continue };
@@ -366,7 +508,8 @@ pub(crate) fn evict_unused(frame: u64) {
                 let ls = t.live_slots.load(Ordering::Acquire);
                 if t.target {
                     if want_target {
-                        target_all.push((lu, k, t.memory, t.est_bytes, ls));
+                        target_all.push(TargetSeen::of(t, lu, ls));
+                        target_keys.push(k);
                     }
                 } else if want_non_target && ls == 0 {
                     let req = if t.pinned() { min_gpu_written_age } else { min_age };
@@ -376,52 +519,22 @@ pub(crate) fn evict_unused(frame: u64) {
                 }
             }
         }
-        // Identify render targets that are safe to evict:
-        // 1. Unreferenced (`live_slots == 0`) targets older than `min_target_age`.
-        // 2. Aliased targets whose console memory `[mem, mem + est_bytes)` was
-        //    physically overwritten by a newer target (`newer.last_used > lu`)
-        //    and untouched for `>= 120` frames (mathematically dead even if a
-        //    stale bindless descriptor slot still names them).
-        let mut target_cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
-        if want_target && !target_all.is_empty() {
-            // Sort by console memory start for O(N log N) overlap detection.
-            let mut by_addr: Vec<(usize, usize, u64)> = target_all
-                .iter()
-                .filter(|&&(_, _, mem, sz, _)| mem != 0 && sz > 0)
-                .map(|&(lu, _, mem, sz, _)| (mem, mem.saturating_add(sz as usize), lu))
+        // The render targets that are safe to evict ([`target_candidates`]).
+        let target_cands: Vec<(u64, (MemoryKey, u64), usize, u64)> =
+            target_candidates(&target_all, frame, min_target_age, overwrite_age)
+                .into_iter()
+                .map(|i| {
+                    let t = &target_all[i];
+                    (t.last_used, target_keys[i], t.memory, t.est_bytes)
+                })
                 .collect();
-            by_addr.sort_unstable_by_key(|&(s, _, _)| s);
-            for &(lu, k, mem, sz, ls) in &target_all {
-                let age = frame.saturating_sub(lu);
-                if ls == 0 && age >= min_target_age {
-                    target_cands.push((lu, k, mem, sz));
-                    continue;
-                }
-                if mem != 0 && sz > 0 && age >= overwrite_age {
-                    let end = mem.saturating_add(sz as usize);
-                    // Check if any target starting before `end` overlaps `[mem, end)` with a newer `last_used`.
-                    let upper = by_addr.partition_point(|&(s, _, _)| s < end);
-                    let mut overwritten = false;
-                    for &(os, oe, olu) in by_addr[..upper].iter().rev() {
-                        if oe <= mem && os.saturating_add(64 << 20) < mem {
-                            break;
-                        }
-                        if os < end && oe > mem && olu > lu {
-                            overwritten = true;
-                            break;
-                        }
-                    }
-                    if overwritten {
-                        target_cands.push((lu, k, mem, sz));
-                    }
-                }
-            }
-        }
         (lb, ub, tb, pressure, cands, target_cands)
     };
     let over_hard = live_b + unused_b > hard_high || pressure;
     let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(64 << 20) };
-    let min_age: u64 = if pressure {
+    let min_age: u64 = if unused_cap > 0 {
+        30
+    } else if pressure {
         60
     } else if live_b + unused_b > total_high {
         90
@@ -1793,6 +1906,11 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<M
         live_slots: AtomicUsize::new(0),
         last_used: AtomicU64::new(crate::frame::current()),
         est_bytes,
+        title_bytes: if target {
+            crate::resource::title_bytes(desc).unwrap_or(full_est_bytes)
+        } else {
+            0
+        },
         views: RwLock::new(HashMap::default()),
         twin: OnceLock::new(),
         written: AtomicU64::new(u64::MAX),
@@ -2319,6 +2437,8 @@ impl MetalTexture {
                         live_slots: AtomicUsize::new(0),
                         last_used: AtomicU64::new(0),
                         est_bytes: 0,
+                        // No title memory of its own (`memory` is 0).
+                        title_bytes: 0,
                         views: RwLock::new(HashMap::default()),
                         twin: OnceLock::new(),
                         written: AtomicU64::new(u64::MAX),
@@ -3121,6 +3241,121 @@ mod tests {
             }
             assert_eq!(hits, u64::from(n <= page));
         }
+    }
+
+    /// A target carries its title memory, by its console layout, from `make`
+    /// to the eviction pass ([`TargetSeen::of`]); a texture the title feeds
+    /// has none there.
+    #[test]
+    fn a_targets_title_bytes_reach_the_eviction_pass() {
+        let name = "a_targets_title_bytes_reach_the_eviction_pass";
+        if super::super::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        const D16_UNORM: u32 = 55;
+        const RGBA8_UNORM: u32 = 28;
+        let desc_of = |format: u32, flags: u32| {
+            let resource = crate::resource::test_texture(256, 256, format, 0);
+            let (_, mut desc) = crate::resource::texture_memory(resource).expect("desc");
+            desc.flags = flags;
+            desc
+        };
+        // SAFETY: a fresh allocation of ours, as the runtime's pools are.
+        let mem = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                1 << 20,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        }
+        .cast::<u8>();
+        assert!(!mem.is_null());
+        let depth = desc_of(D16_UNORM, DEPTH_FLAG);
+        let target = make(mem as usize, &depth, 0, 0).expect("a depth target");
+        let bytes = crate::resource::title_bytes(&depth).expect("a layout");
+        assert!(target.target);
+        assert_eq!(target.title_bytes, bytes);
+        assert!(
+            bytes < target.est_bytes,
+            "a 16-bit map: less than four bytes a texel"
+        );
+        let seen = TargetSeen::of(&target, 7, 2);
+        assert_eq!(
+            (seen.title_bytes, seen.est_bytes),
+            (bytes, target.est_bytes)
+        );
+        assert_eq!(
+            (seen.memory, seen.last_used, seen.live_slots),
+            (mem as usize, 7, 2)
+        );
+        let fed = make(mem as usize, &desc_of(RGBA8_UNORM, 0), 0, 0).expect("a texture");
+        assert!(!fed.target);
+        assert_eq!(fed.title_bytes, 0);
+    }
+
+    /// What `evict_unused` takes from the targets it saw: an unreferenced one
+    /// when it is old and, sooner, one whose title memory holds a target used
+    /// since. That memory is the target's own (`title_bytes`), not the
+    /// estimate of its GPU memory, by which shadow maps placed back to back
+    /// lie in each other.
+    #[test]
+    fn eviction_measures_a_target_by_its_title_memory() {
+        let (frame, min_age, overwrite_age) = (1_000, 600, 240);
+        // A 16-bit depth map: two bytes a texel in title memory, four by the estimate.
+        let map = |memory: usize, last_used: u64, live_slots: usize| TargetSeen {
+            last_used,
+            memory,
+            est_bytes: 768 * 768 * 4,
+            live_slots,
+            title_bytes: 768 * 768 * 2,
+        };
+        let a = 0x7100_0000usize;
+        let step = (768 * 768 * 2usize).next_multiple_of(1 << 16);
+        let candidates =
+            |seen: &[TargetSeen]| target_candidates(seen, frame, min_age, overwrite_age);
+        // Three back to back, the last one used since the others: sampled
+        // through their slots or not, none is in another.
+        for live_slots in [0, 3] {
+            let maps = [
+                map(a, 700, live_slots),
+                map(a + step, 700, live_slots),
+                map(a + 2 * step, 990, 0),
+            ];
+            assert!(candidates(&maps).is_empty(), "named by {live_slots}");
+            // The one used since placed first: it does not reach the next either.
+            let maps = [map(a, 990, 0), map(a + step, 700, live_slots)];
+            assert!(
+                candidates(&maps).is_empty(),
+                "after the newer one, named by {live_slots}"
+            );
+        }
+        // One placed over the first and used since: the first goes, at `overwrite_age`.
+        let over = |last_used| {
+            let newer = TargetSeen {
+                title_bytes: 4096,
+                ..map(a + 4096, 990, 0)
+            };
+            [map(a, last_used, 0), newer]
+        };
+        assert_eq!(candidates(&over(700)), [0]);
+        assert!(candidates(&over(800)).is_empty(), "too recently used");
+        // One used before it does not overwrite it.
+        let older = TargetSeen {
+            title_bytes: 4096,
+            ..map(a + 4096, 600, 0)
+        };
+        assert!(!candidates(&[map(a, 700, 0), older]).contains(&0));
+        // Unreferenced and old: it goes with nothing over it.
+        assert_eq!(candidates(&[map(a, 990, 0), map(a + step, 400, 0)]), [1]);
+        // A depth twin's plane has no title memory: in no overlap.
+        let plane = TargetSeen {
+            memory: 0,
+            title_bytes: 0,
+            ..map(0, 700, 1)
+        };
+        assert!(candidates(&[plane, map(a, 990, 0)]).is_empty());
     }
 
     #[test]

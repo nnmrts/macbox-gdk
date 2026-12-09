@@ -79,6 +79,10 @@ pub mod dxgi;
 mod mask_count;
 // mac: typed views outside every GPU wrap; plain std, so its tests run everywhere.
 mod unwrapped_views;
+// mac: float clear values for integer render targets (D3D11.3 5.2.3.1);
+// plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod int_clear;
 // mac: `MACBOX_RENDER_SIZE_LOG=1`, log only; plain std, so its tests run
 // everywhere.
 mod render_size;
@@ -188,6 +192,10 @@ mod tdr;
 mod wait_probe;
 mod whole_changed;
 mod hot_pages;
+// Each frame's time, present to present, for the frame line; plain std, so
+// its tests run everywhere.
+#[cfg(any(windows, test))]
+mod frame_times;
 // Its rules are plain std, so their tests run everywhere.
 #[cfg(any(windows, test))]
 mod texback;
@@ -394,6 +402,14 @@ pub fn read_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
 
 #[cfg(windows)]
 pub use gdk_pipeline::make_dir;
+
+/// Promotes the calling macOS thread to `QOS_CLASS_USER_INTERACTIVE` (and
+/// optionally Mach real-time `THREAD_TIME_CONSTRAINT_POLICY`) via the Metal
+/// Unix bridge so real-time audio threads stay on performance cores.
+#[cfg(windows)]
+pub fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64) {
+    metal::bridge::promote_current_thread_qos(realtime)
+}
 
 #[cfg(test)]
 mod read_file_tests {

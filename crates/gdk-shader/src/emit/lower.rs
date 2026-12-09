@@ -201,6 +201,8 @@ pub(crate) struct Lowered {
     /// title-memory page table, one entry per load.
     #[cfg(test)]
     pub raw_loads: [Vec<usize>; 2],
+    #[cfg(test)]
+    pub guarded_half_decodes: usize,
     /// Mac: the written raw buffer loads' offset (where a constant) and
     /// mask of the dwords each reads.
     #[cfg(test)]
@@ -262,6 +264,43 @@ thread_local! {
     pub(crate) static MARK_SHOWN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+thread_local! {
+    /// While [`half_local_reads`] runs: the half-local reads of the
+    /// lowering under way.
+    static LOCAL_READS: std::cell::RefCell<Option<Vec<LocalRead>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A read across the halves answered from the reader's own half
+/// ([`Lower::same_half`] with half-local reads).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LocalRead {
+    /// The IR block it is in.
+    pub block: usize,
+    /// It reads another lane's value (a first lane, a lane by number) that
+    /// may differ between the halves: the half's own answer can be wrong in
+    /// every lane of a half. A lane mask's own half holds that half's lanes
+    /// exactly, and a reduction or a value every lane holds alike is not one.
+    pub value: bool,
+}
+
+/// Runs `lowering` (of one program, on this thread) and returns, with what
+/// it returns, each read across the halves it answered from the reader's
+/// own half: what `emit::walk` weighs an opened form by.
+pub(crate) fn half_local_reads<T>(lowering: impl FnOnce() -> T) -> (T, Vec<LocalRead>) {
+    LOCAL_READS.set(Some(Vec::new()));
+    let made = lowering();
+    (made, LOCAL_READS.take().unwrap_or_default())
+}
+
+/// Notes a half-local read for [`half_local_reads`].
+fn note_local_read(read: LocalRead) {
+    LOCAL_READS.with_borrow_mut(|v| {
+        if let Some(v) = v {
+            v.push(read);
+        }
+    });
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_with(parts, None, None)
@@ -276,6 +315,12 @@ pub(crate) fn lower_with(
     // What every retry would work out again from the program alone.
     let kept = exchange::Kept::default();
     loop {
+        // Only the attempt that is kept counts.
+        LOCAL_READS.with_borrow_mut(|v| {
+            if let Some(v) = v {
+                v.clear();
+            }
+        });
         // Tests: a fresh one for each retry, as before it was kept.
         #[cfg(test)]
         let fresh = FRESH_KEPT.get().then(exchange::Kept::default);
@@ -420,6 +465,7 @@ struct Lower<'a> {
     /// Float constants and values from integers the lowering made
     /// ([`Mac::fast_math`]).
     known: fast_math::Known,
+    mask_uses: std::cell::OnceCell<unused_masks::MaskUses>,
     ray_queries: Map<u32, rayquery::OpenQuery>,
     ray_query_pool: Map<u32, V>,
     /// Values (missing in `vals`) whose low 16 bits are known: a 16-bit
@@ -482,6 +528,7 @@ struct Lower<'a> {
     tail: Vec<Option<usize>>,
     /// The program writes UAVs: barriers fence them too.
     writes_uavs: bool,
+    uav_barriers: Set<(usize, usize)>,
     /// The program synchronizes across threadgroups through device memory
     /// (globally coherent loads/stores, cache invalidations, or standalone
     /// `s_waitcnt_vscnt 0` with buffer/global atomics): UAV accesses use
@@ -1086,6 +1133,7 @@ impl<'a> Lower<'a> {
             vals: Map::default(),
             floats: Map::default(),
             known: Default::default(),
+            mask_uses: Default::default(),
             ray_queries: Map::default(),
             ray_query_pool: Map::default(),
             low16: Map::default(),
@@ -1126,6 +1174,7 @@ impl<'a> Lower<'a> {
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             writes_uavs,
+            uav_barriers: barriers::uav_fence_sites(p, writes_uavs, device_sync),
             device_sync,
             heap: [false; 2],
             heap_domains: 0,
@@ -2000,6 +2049,13 @@ impl<'a> Lower<'a> {
         };
         self.s.m.read_only_buffers =
             !self.writes_uavs && self.s.memory_dirty.is_none() && !self.heap[1];
+        if !self.device_sync && self.s.memory_dirty.is_none() && self.uav_barriers.is_empty() {
+            for &(_, h) in &self.s.root_srvs {
+                if !self.s.m.immutable_handles.contains(&h) {
+                    self.s.m.immutable_handles.push(h);
+                }
+            }
+        }
         Ok(Lowered {
             cmp_samplers,
             root_cbvs,
@@ -2086,6 +2142,8 @@ impl<'a> Lower<'a> {
             early_depth_stencil: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
             #[cfg(test)]
             raw_loads,
+            #[cfg(test)]
+            guarded_half_decodes: self.s.m.guarded_call_count("dx.op.legacyF16ToF32"),
             #[cfg(test)]
             raw_load_args,
             dxil: {
@@ -4436,8 +4494,8 @@ impl<'a> Lower<'a> {
     /// Thread-group sync with a shared-memory fence, and a UAV fence when
     /// the program writes UAVs (the waits before an s_barrier make those
     /// writes visible on the console).
-    fn group_barrier(&mut self) {
-        let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+    fn group_barrier(&mut self, uav_fence: bool) {
+        let mode = if uav_fence { 1 | 2 | 8 } else { 1 | 8 };
         self.barrier_with(self.cur, mode);
     }
 
@@ -4492,7 +4550,7 @@ impl<'a> Lower<'a> {
                     || name.contains("permute"));
         let r = match &inst.fields {
             Fields::Sop { .. } if name == "s_waitcnt_vscnt" => {
-                if self.writes_uavs {
+                if self.uav_barriers.contains(&(b, i)) {
                     self.barrier_with(self.cur, 2);
                 }
                 Ok(())
@@ -4500,7 +4558,7 @@ impl<'a> Lower<'a> {
             Fields::Sop { .. } => self.sop(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
-                self.group_barrier();
+                self.group_barrier(self.uav_barriers.contains(&(b, i)));
                 Ok(())
             }
             Fields::Sopp { .. } => Ok(()),
@@ -4967,6 +5025,25 @@ impl<'a> Lower<'a> {
                 let m = self.s.m.bin(c, Bin::Shl, one, a);
                 let m = self.s.m.bin(c, Bin::Sub, m, one);
                 (self.s.m.bin(c, Bin::Shl, m, b), None)
+            }
+            "s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hh_b32_b16" => {
+                // D = {S1 half, S0 half}, `ll`/`lh`/`hh` naming the S0 and S1
+                // halves (RDNA2 ISA, SOP2 opcodes 50-52); no SCC.
+                let (a, b) = (src32(self, 0)?, src32(self, 1)?);
+                let k16 = self.s.m.i32(16);
+                let a = if name == "s_pack_hh_b32_b16" {
+                    self.s.m.bin(c, Bin::LShr, a, k16)
+                } else {
+                    let low = self.s.m.i32(0xFFFF);
+                    self.s.m.bin(c, Bin::And, a, low)
+                };
+                let b = if name == "s_pack_ll_b32_b16" {
+                    self.s.m.bin(c, Bin::Shl, b, k16)
+                } else {
+                    let high = self.s.m.i32(0xFFFF_0000);
+                    self.s.m.bin(c, Bin::And, b, high)
+                };
+                (self.s.m.bin(c, Bin::Or, a, b), None)
             }
             _ => return Err(name),
         };
@@ -7753,9 +7830,7 @@ impl<'a> Lower<'a> {
                             let r = self.read_lane_across(a, lane)?;
                             return int(self, r);
                         }
-                        self.same_half(
-                            "a lane read that may cross 32-lane halves (wave64 on a 32-lane host)",
-                        )?;
+                        self.same_half(halves::LANE_ACROSS)?;
                     }
                 }
                 let lane = self.own_half_lane(lane);
@@ -7872,7 +7947,11 @@ impl<'a> Lower<'a> {
                         let r = self.first_lane_across(a)?;
                         return int(self, r);
                     }
-                    self.same_half(halves::FIRST_ACROSS)?;
+                    // A texel every lane loads alike is the same first lane
+                    // in either half (local fix, `emit::walk`).
+                    let texel = matches!(v.src.first(), Some(&Operand::Vector { reg, .. })
+                        if inst.read(Reg::V(reg)).is_some_and(|x| self.alike_texel(x)));
+                    self.same_half_as(halves::FIRST_ACROSS, !texel)?;
                 }
                 let a = s(self, 0)?;
                 // shortcut: without console lanes, the first lane of the host
@@ -11924,6 +12003,11 @@ impl<'a> Lower<'a> {
                     // A mask nothing else read as one (`Structured::joined`).
                     (None, _) => match self.x.st.joined.get(&arg) {
                         Some(&m) => self.boolean(m, qb).map_err(|w| unsupported(offset, w))?,
+                        None if self.x.native.stage == HwStage::Cs && !self.x.native.wave64
+                            && self.unused_mask_input(b, n, phi.value) =>
+                        {
+                            self.s.m.bool(false)
+                        }
                         // Data joined with masks where lanes take different
                         // edges, every mask edge leaving out the lanes that
                         // skipped the code writing it: their bit is 0.
@@ -11963,205 +12047,15 @@ impl<'a> Lower<'a> {
     }
 }
 
-#[cfg(test)]
-mod tests;
-
 /// What a descriptor's address or format dword holds as data.
 const DESCRIPTOR_WORD: Why = "a descriptor's address or format read as data";
 /// What a constant buffer's descriptor dword holds as data.
 const CBV_DESCRIPTOR_WORD: Why = "a constant buffer's descriptor read as data";
 
-struct ValueReaders {
-    phis: Map<Value, Vec<Value>>,
-    insts: Map<Value, Vec<Site>>,
-}
+mod int_consumers;
+use int_consumers::{ValueReaders, is_int_only_consumer, is_type_neutral_passthrough};
 
-impl ValueReaders {
-    fn build(p: &Program) -> Self {
-        let mut phis: Map<Value, Vec<Value>> = Map::default();
-        let mut insts: Map<Value, Vec<Site>> = Map::default();
-        for (b, block) in p.blocks.iter().enumerate() {
-            for phi in &block.phis {
-                for &arg in &phi.args {
-                    phis.entry(arg).or_default().push(phi.value);
-                }
-            }
-            for (i, inst) in block.insts.iter().enumerate() {
-                for &(_, v) in &inst.reads {
-                    insts.entry(v).or_default().push((b, i));
-                }
-            }
-        }
-        Self { phis, insts }
-    }
-}
+mod unused_masks;
 
-fn operand_has_reg(op: Operand, r: Reg) -> bool {
-    match (op, r) {
-        (Operand::Vector { reg, dwords }, Reg::V(v)) => {
-            v >= reg && v < reg.saturating_add(dwords)
-        }
-        (Operand::Scalar { code, dwords }, Reg::S(s)) => {
-            s >= code && s < code.saturating_add(dwords)
-        }
-        _ => false,
-    }
-}
-
-fn is_type_neutral_passthrough(u: &Inst, regs: &[Reg]) -> bool {
-    let name = u.name();
-    match &u.fields {
-        Fields::Valu(v) => {
-            if v.abs != 0 || v.neg != 0 || v.neg_hi != 0 || v.clamp || v.omod != 0 {
-                return false;
-            }
-            if name == "v_readlane_b32" {
-                return v.src.first().is_some_and(|&s0| {
-                    regs.iter().all(|&r| operand_has_reg(s0, r))
-                }) && !v.src.get(1).is_some_and(|&s1| {
-                    regs.iter().any(|&r| operand_has_reg(s1, r))
-                });
-            }
-            matches!(
-                name,
-                "v_mov_b32"
-                    | "v_cndmask_b32"
-                    | "v_readfirstlane_b32"
-                    | "v_and_b32"
-                    | "v_or_b32"
-                    | "v_xor_b32"
-                    | "v_not_b32"
-                    | "v_or3_b32"
-            )
-        }
-        Fields::Sop { .. } => matches!(
-            name,
-            "s_mov_b32"
-                | "s_cmov_b32"
-                | "s_cselect_b32"
-                | "s_and_b32"
-                | "s_or_b32"
-                | "s_xor_b32"
-                | "s_not_b32"
-        ),
-        _ => false,
-    }
-}
-
-fn is_int_only_consumer(u: &Inst, regs: &[Reg]) -> bool {
-    let name = u.name();
-    match &u.fields {
-        Fields::Valu(v) => {
-            if v.abs != 0 || v.neg != 0 || v.neg_hi != 0 || v.clamp || v.omod != 0 {
-                return false;
-            }
-            if name == "v_readlane_b32" {
-                return v.src.get(1).is_some_and(|&s1| {
-                    regs.iter().all(|&r| operand_has_reg(s1, r))
-                }) && !v.src.first().is_some_and(|&s0| {
-                    regs.iter().any(|&r| operand_has_reg(s0, r))
-                });
-            }
-            const INT_SUFFIXES: &[&str] = &[
-                "_u32", "_i32", "_u16", "_i16", "_u24", "_i24", "_u8", "_i8", "_u64", "_i64",
-                "_ubyte0", "_ubyte1", "_ubyte2", "_ubyte3",
-            ];
-            if INT_SUFFIXES.iter().any(|s| name.ends_with(s)) {
-                return true;
-            }
-            matches!(
-                name,
-                "v_lshlrev_b32"
-                    | "v_lshlrev_b16"
-                    | "v_lshlrev_b64"
-                    | "v_lshrrev_b32"
-                    | "v_lshrrev_b16"
-                    | "v_lshrrev_b64"
-                    | "v_lshl_or_b32"
-                    | "v_and_or_b32"
-                    | "v_bfi_b32"
-                    | "v_bfm_b32"
-                    | "v_bfrev_b32"
-                    | "v_ffbl_b32"
-                    | "v_bcnt_u32_b32"
-                    | "v_alignbit_b32"
-                    | "v_alignbyte_b32"
-                    | "v_perm_b32"
-            )
-        }
-        Fields::Sop { .. } => {
-            const SOP_INT_SUFFIXES: &[&str] = &["_u32", "_i32", "_u64", "_i64"];
-            if SOP_INT_SUFFIXES.iter().any(|s| name.ends_with(s)) {
-                return true;
-            }
-            matches!(
-                name,
-                "s_lshl_b32"
-                    | "s_lshr_b32"
-                    | "s_lshl_b64"
-                    | "s_lshr_b64"
-                    | "s_bitcmp0_b32"
-                    | "s_bitcmp1_b32"
-                    | "s_bitset0_b32"
-                    | "s_bitset1_b32"
-                    | "s_ff0_i32_b32"
-                    | "s_ff1_i32_b32"
-                    | "s_bcnt0_i32_b32"
-                    | "s_bcnt1_i32_b32"
-                    | "s_flbit_i32_b32"
-            )
-        }
-        Fields::Image {
-            addr,
-            data,
-            rsrc,
-            sampler,
-            ..
-        } => {
-            (matches!(name, "image_load" | "image_load_mip" | "image_store")
-                || name.starts_with("image_atomic_"))
-                && regs.iter().all(|&r| {
-                    addr.iter().any(|&a| operand_has_reg(a, r))
-                        && !operand_has_reg(*data, r)
-                        && !operand_has_reg(*rsrc, r)
-                        && !sampler.is_some_and(|s| operand_has_reg(s, r))
-                })
-        }
-        Fields::Buffer {
-            addr,
-            soffset,
-            data,
-            rsrc,
-            ..
-        } => regs.iter().all(|&r| {
-            (operand_has_reg(*addr, r) || operand_has_reg(*soffset, r))
-                && !data.is_some_and(|d| operand_has_reg(d, r))
-                && !operand_has_reg(*rsrc, r)
-        }),
-        Fields::Ds { addr, data, .. } => regs.iter().all(|&r| {
-            addr.is_some_and(|a| operand_has_reg(a, r))
-                && !data.iter().any(|&d| operand_has_reg(d, r))
-        }),
-        Fields::Smem {
-            soffset,
-            base,
-            data,
-            ..
-        } => regs.iter().all(|&r| {
-            operand_has_reg(*soffset, r)
-                && !operand_has_reg(*base, r)
-                && !data.is_some_and(|d| operand_has_reg(d, r))
-        }),
-        Fields::Flat {
-            addr,
-            saddr,
-            data,
-            ..
-        } => regs.iter().all(|&r| {
-            (addr.is_some_and(|a| operand_has_reg(a, r))
-                || saddr.is_some_and(|s| operand_has_reg(s, r)))
-                && !data.is_some_and(|d| operand_has_reg(d, r))
-        }),
-        _ => false,
-    }
-}
+#[cfg(test)]
+mod tests;

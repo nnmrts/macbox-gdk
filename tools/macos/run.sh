@@ -98,26 +98,40 @@ if [ "$MACBOX_GPU" = metal ]; then
     case "$(/bin/realpath "$WINE")" in
         *.app/Contents/SharedSupport/CrossOver/*) d MACBOX_METAL_ARCHIVE_WRITE 0 ;;
     esac
-    d MACBOX_UNIX_WATCH 1
+    # 0: the Unix write-watch fast path (b2701cc) left some interior scenes dark
+    # on some launches.
+    d MACBOX_UNIX_WATCH 0
     d MACBOX_METAL_RETINA 0
     d MACBOX_METAL_RT_COMPRESS 0
-    d MACBOX_METAL_LAZY_CPU_WRAPS 0
     d MACBOX_METAL_AMORTIZE_VIEW_PRUNE 1
     d MACBOX_METAL_CLEAN_VERIFY 1
     export WINEDLLPATH="$BRIDGE${WINEDLLPATH:+:$WINEDLLPATH}"
 fi
 
-# Auto-tune Metal memory defaults for <=16 GiB Apple Silicon Macs and enable
-# hardware RayQuery RT by default on M3+ (Apple9+) Macs with >16 GiB RAM
-# (explicit user environment variables always win via `d`).
+# Auto-tune Metal memory defaults for <=18 GiB Apple Silicon Macs (explicit
+# user environment variables always win via `d`). Hardware RayQuery RT is
+# opt-in everywhere (MACBOX_METAL_HW_RT=1): on an M3 Max its first generation
+# RT hardware made an intro scene's compute ~3.4x slower (83 ms vs 24 ms a
+# frame; 47 ms GPU with HW_RT_ALL=0 vs 40 ms off), where M4 measured a small gain.
 HOST_RAM_BYTES="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
 CPU_BRAND="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "")"
 if [ "$MACBOX_GPU" = metal ] && [ "${HOST_RAM_BYTES:-0}" -gt 0 ] 2>/dev/null; then
-    if [ "$HOST_RAM_BYTES" -le 17179869184 ]; then
+    if [ "$HOST_RAM_BYTES" -le 19327352832 ]; then
         d MACBOX_METAL_MAX_TEX_DIM 128
         d MACBOX_WINDOW_MAX 1280x720
         d MACBOX_METALFX_FG 0
+        d MACBOX_SPILL_SHADERS 1
+        d MACBOX_METAL_LAZY_CPU_WRAPS 1
+        d MACBOX_MLOCK_XMEM 0
+        d MACBOX_TIGHT_HEAPS 1
+        d MACBOX_TEXTURE_UNUSED_MB 32
+        d MACBOX_SPLIT_WRAPS_MB 32
+        d MACBOX_DSTORAGE_WORKERS 3
+        d MACBOX_PIPELINE_WORKERS 3
     fi
+fi
+if [ "$MACBOX_GPU" = metal ]; then
+    d MACBOX_METAL_LAZY_CPU_WRAPS 0
 fi
 
 # Generic Apple Silicon / RDNA2 wave64-to-SIMD32 / DirectStorage compatibility
@@ -150,7 +164,7 @@ d MACBOX_SCREEN_PASS_WAIT 15
 d MACBOX_PRESENT_COMPOSITE 1
 d MACBOX_HALVES_LOCAL 1
 d MACBOX_HALVES_SHARED_LDS 1
-d MACBOX_PAIRED_WAVES 1
+d MACBOX_PAIRED_WAVES 0
 d MACBOX_HALVES_LDS_ORDER 1
 d MACBOX_HALVES_ORDER 1
 d MACBOX_HALVES_EXCHANGE 1
@@ -194,6 +208,15 @@ d MACBOX_DRAIN_BEFORE 4fb41636
 # lives there), which macOS or the user may clear.
 d MACBOX_DATA_DIR "$HOME/Library/Application Support/macbox-gdk/data"
 mkdir -p "$MACBOX_DATA_DIR"
+# Decommit freed mimalloc arenas promptly under Wine so multi-thread bursts
+# (shader translation, descriptor sync, streaming) do not retain gigabytes of
+# cold swapped-out Untagged segments over long sessions.
+d MIMALLOC_PURGE_DELAY 0
+d MIMALLOC_PURGE_DECOMMITS 1
+d MIMALLOC_ARENA_EAGER_COMMIT 0
+# Pin deferred CPU-only XMem title commits in wired RAM via mlock (with a
+# hard host headroom cap) so macOS cannot compress or swap active game memory.
+d MACBOX_MLOCK_XMEM 1
 
 # Convert POSIX /... path env vars to Wine Z:\... paths for gdk-run.exe.
 for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DIR MACBOX_BCPACK_TABLES MACBOX_CONFIG MACBOX_KEYS_FILE MACBOX_CAPTURE MACBOX_AB_FILE MACBOX_SHADER_REPLACE; do

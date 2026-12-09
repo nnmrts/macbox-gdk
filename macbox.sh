@@ -20,7 +20,7 @@ Usage:
   ./macbox.sh --help
 
 Presets (--preset <name>, auto-selected from Mac RAM if omitted; explicit flags always override):
-  low-ram     <=16 GiB Mac:  Series S, 1280x720, no retina, max tex 128, FG off
+  low-ram     <=18 GiB Mac:  Series S, 1280x720, no retina, max tex 128, FG off, tight RAM
   balanced    24 GiB Mac:    Series S, 1280x720, no retina, max tex 256, FG on
   quality     32+ GiB Mac:   Series X, 1920x1080, no retina, full textures, FG on
   bench       Benchmark:     Series S, 1280x720, no retina, max tex 256, FG off, stats=2, log=info
@@ -32,6 +32,10 @@ Console & Backend:
 
 Display & Upscaling:
   --window <WxH>                  Max window size, e.g. 1280x720 or 1920x1080
+  --fullscreen | --no-fullscreen  Borderless window over the whole display under the pointer
+                                  (MACBOX_FULLSCREEN); moved to another display, it fills that one.
+                                  --window is then ignored. The title renders at the same
+                                  resolution; only upscaling and frame generation output grow
   --retina | --no-retina          Toggle Retina HiDPI backing (MACBOX_METAL_RETINA)
   --fg | --no-fg                  Toggle MetalFX Frame Generation (MACBOX_METALFX_FG)
   --fps-hud | --no-fps-hud        Toggle in-window FPS/RAM HUD (MACBOX_FPS_HUD)
@@ -48,6 +52,11 @@ GPU, Shaders & Streaming:
   --read-watch | --no-read-watch  Toggle CPU read-watch diagnostics for texback
   --fault-tracking | --no-fault-tracking  Toggle write-fault page tracking
   --dstorage-workers <N>          DirectStorage worker thread count (default: 6)
+  --prewarm                       Translate and compile every pipeline the title creates as it
+                                  creates it (MACBOX_PREWARM_ALL=1). Run once after a rebuild that
+                                  changed the shader translator, with the same flags you play with,
+                                  wait at the title screen until the log says
+                                  'host pipelines all made', then quit and play normally.
 
 Paths & Caches:
   --cache-dir <dir>               Shader/pipeline cache dir (default: ~/Library/Caches/macbox-gdk/cache)
@@ -147,10 +156,18 @@ DRY_RUN=0
 
 ENV_GPU=""
 ENV_WINDOW=""
+ENV_FULLSCREEN=""
 ENV_RETINA=""
 ENV_FG=""
 ENV_HUD=""
 ENV_MAX_TEX_DIM=""
+ENV_SPILL_SHADERS=""
+ENV_LAZY_CPU_WRAPS=""
+ENV_MLOCK_XMEM=""
+ENV_TIGHT_HEAPS=""
+ENV_TEX_UNUSED_MB=""
+ENV_SPLIT_WRAPS_MB=""
+ENV_PIPELINE_WORKERS=""
 ENV_RT_COMPRESS=""
 ENV_HW_RT=""
 ENV_TEXBACK=""
@@ -172,6 +189,7 @@ ENV_KEYMAP=""
 ENV_MOUSE_SENS=""
 ENV_MOUSE_DEADZONE=""
 ENV_STEER_RAMP=""
+ENV_PREWARM=""
 
 require_val() {
     [ $# -ge 2 ] || { echo "macbox: option '$1' requires a value" >&2; exit 1; }
@@ -188,6 +206,14 @@ apply_preset() {
             ENV_MAX_TEX_DIM="128"
             ENV_FG="0"
             ENV_PAIRED_WAVES="0"
+            ENV_SPILL_SHADERS="1"
+            ENV_LAZY_CPU_WRAPS="1"
+            ENV_MLOCK_XMEM="0"
+            ENV_TIGHT_HEAPS="1"
+            ENV_TEX_UNUSED_MB="32"
+            ENV_SPLIT_WRAPS_MB="32"
+            ENV_DSTORAGE_WORKERS="3"
+            ENV_PIPELINE_WORKERS="3"
             ;;
         balanced)
             CONSOLE="series-s"
@@ -300,6 +326,10 @@ while [ $# -gt 0 ]; do
             require_val "$@"; ENV_WINDOW="$2"; shift 2 ;;
         --window=*)
             ENV_WINDOW="${1#*=}"; shift ;;
+        --fullscreen)
+            ENV_FULLSCREEN="1"; shift ;;
+        --no-fullscreen)
+            ENV_FULLSCREEN="0"; shift ;;
         --retina)
             ENV_RETINA="1"; shift ;;
         --no-retina)
@@ -396,6 +426,8 @@ while [ $# -gt 0 ]; do
             ENV_STEER_RAMP="1"; shift ;;
         --diagnostics)
             ENV_DIAGNOSTICS="1"; shift ;;
+        --prewarm)
+            ENV_PREWARM="1"; shift ;;
         --dry-run)
             DRY_RUN=1; shift ;;
         --)
@@ -456,10 +488,20 @@ fi
 
 export_if_set MACBOX_GPU "$ENV_GPU"
 export_if_set MACBOX_WINDOW_MAX "$ENV_WINDOW"
+export_if_set MACBOX_FULLSCREEN "$ENV_FULLSCREEN"
 export_if_set MACBOX_METAL_RETINA "$ENV_RETINA"
 export_if_set MACBOX_METALFX_FG "$ENV_FG"
 export_if_set MACBOX_FPS_HUD "$ENV_HUD"
+# The Metal bridge reads MACBOX_METAL_FPS_OVERLAY; MACBOX_FPS_HUD alone is not read.
+export_if_set MACBOX_METAL_FPS_OVERLAY "$ENV_HUD"
 export_if_set MACBOX_METAL_MAX_TEX_DIM "$ENV_MAX_TEX_DIM"
+export_if_set MACBOX_SPILL_SHADERS "$ENV_SPILL_SHADERS"
+export_if_set MACBOX_METAL_LAZY_CPU_WRAPS "$ENV_LAZY_CPU_WRAPS"
+export_if_set MACBOX_MLOCK_XMEM "$ENV_MLOCK_XMEM"
+export_if_set MACBOX_TIGHT_HEAPS "$ENV_TIGHT_HEAPS"
+export_if_set MACBOX_TEXTURE_UNUSED_MB "$ENV_TEX_UNUSED_MB"
+export_if_set MACBOX_SPLIT_WRAPS_MB "$ENV_SPLIT_WRAPS_MB"
+export_if_set MACBOX_PIPELINE_WORKERS "$ENV_PIPELINE_WORKERS"
 export_if_set MACBOX_METAL_RT_COMPRESS "$ENV_RT_COMPRESS"
 export_if_set MACBOX_METAL_HW_RT "$ENV_HW_RT"
 export_if_set MACBOX_TEXTURE_BACK "$ENV_TEXBACK"
@@ -481,6 +523,11 @@ export_if_set MACBOX_KEYMAP "$ENV_KEYMAP"
 export_if_set MACBOX_MOUSE_SENS "$ENV_MOUSE_SENS"
 export_if_set MACBOX_MOUSE_DEADZONE "$ENV_MOUSE_DEADZONE"
 export_if_set MACBOX_STEER_RAMP "$ENV_STEER_RAMP"
+export_if_set MACBOX_PREWARM_ALL "$ENV_PREWARM"
+if [ -n "$ENV_PREWARM" ] && [ "$DRY_RUN" -eq 0 ]; then
+    echo "macbox: prewarm: every pipeline the title creates is translated and compiled now;"
+    echo "macbox: prewarm: wait at the title screen for 'host pipelines all made', then quit and relaunch without --prewarm"
+fi
 
 # Build gdk-run argument list while preserving any trailing `-- <title-args>` verbatim.
 if [ "$DRY_RUN" -eq 1 ]; then

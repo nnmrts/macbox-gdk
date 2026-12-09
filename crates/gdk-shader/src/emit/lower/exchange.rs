@@ -200,6 +200,7 @@ pub(super) struct Kept {
     /// The program's def sites ([`def_sites`]).
     pub(super) defs: std::cell::OnceCell<(Map<Value, usize>, Map<Value, usize>)>,
     /// The last [`Lower::live_edges`], with the phis read it was for (sorted).
+    #[allow(clippy::type_complexity)]
     pub(super) live: std::cell::RefCell<Option<(Vec<Value>, Set<(Value, usize)>)>>,
     /// [`mac::read_as_numbers`] of the program by the values asked about.
     pub(super) numbers: std::cell::RefCell<Map<Vec<Value>, bool>>,
