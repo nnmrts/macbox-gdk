@@ -55,7 +55,7 @@ impl Game {
             let err = String::from_utf8_lossy(&o.stderr);
             // The script's own `FAIL:` line (lib.sh `die`) over any log tail.
             let lines = || err.lines().chain(text.lines()).filter(|l| !l.trim().is_empty());
-            let last = lines().filter(|l| l.starts_with("FAIL:")).last().or_else(|| lines().last()).unwrap_or("failed").to_owned();
+            let last = lines().rfind(|l| l.starts_with("FAIL:")).or_else(|| lines().next_back()).unwrap_or("failed").to_owned();
             bail!("{last}");
         }
         Ok(text)
@@ -67,7 +67,7 @@ impl Game {
         let text = String::from_utf8_lossy(&o.stdout).trim().to_owned();
         if !o.status.success() {
             let err = String::from_utf8_lossy(&o.stderr);
-            let last = err.lines().chain(text.lines()).filter(|l| !l.trim().is_empty()).last().unwrap_or("failed").to_owned();
+            let last = err.lines().chain(text.lines()).rfind(|l| !l.trim().is_empty()).unwrap_or("failed").to_owned();
             bail!("{name}: {last}");
         }
         Ok(text)

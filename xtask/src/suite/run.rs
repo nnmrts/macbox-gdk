@@ -313,9 +313,9 @@ impl Run {
 
     fn spot(&mut self, spot: &Spot) {
         let idx = self.results["spots"].as_array().map_or(0, Vec::len);
-        self.results["spots"]
-            .as_array_mut()
-            .map(|a| a.push(json!({"id": spot.id, "name": spot.name, "state": "running", "tests": []})));
+        if let Some(a) = self.results["spots"].as_array_mut() {
+            a.push(json!({"id": spot.id, "name": spot.name, "state": "running", "tests": []}));
+        }
         self.save();
         self.say(format!("spot {}: {}", spot.id, spot.name));
         let folder = self.out.join(&spot.id);
@@ -334,7 +334,9 @@ impl Run {
             s["state"] = json!("error");
             s["error"] = json!(format!("{e:#}"));
             for t in tests {
-                s["tests"].as_array_mut().map(|a| a.push(json!({"id": t.id, "name": t.title(), "kind": t.kind, "status": "error", "note": "spot not reached"})));
+                if let Some(a) = s["tests"].as_array_mut() {
+                    a.push(json!({"id": t.id, "name": t.title(), "kind": t.kind, "status": "error", "note": "spot not reached"}));
+                }
             }
             self.save();
             let _ = self.game.leave_photo();
@@ -367,7 +369,9 @@ impl Run {
             r["kind"] = json!(t.kind);
             r["limits"] = json!({"min": t.min.or(t.min_fps), "max": t.max, "max_moving": t.max_moving});
             self.say(format!("    {}: value {} {}", r["status"].as_str().unwrap_or("?"), r["value"], r["note"].as_str().unwrap_or("")));
-            self.results["spots"][idx]["tests"].as_array_mut().map(|a| a.push(r));
+            if let Some(a) = self.results["spots"][idx]["tests"].as_array_mut() {
+                a.push(r);
+            }
             self.save();
         }
         self.results["spots"][idx]["state"] = json!("done");
