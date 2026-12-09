@@ -3565,6 +3565,11 @@ static const u64 K_DISPATCH_WRITE_BUF = 1ull << 33;
 static const u64 K_DISPATCH_WRITE_TEX = 1ull << 34;
 static const u64 K_DISPATCH_HAS_WRITE_MASK = 1ull << 35;
 
+static int dispatch_may_write_buffers(u64 header)
+{
+    return !(header & K_DISPATCH_HAS_WRITE_MASK) || (header & K_DISPATCH_WRITE_BUF);
+}
+
 // Indirect records are clamped on the GPU before they run, as the D3D12
 // path clamps them (src/indirect-clamp.hlsl, the same rules): vertex and
 // index counts to 2^24, instances to 2^26 vertex instances, groups to
@@ -4700,9 +4705,9 @@ static NTSTATUS submit(void *p)
                     if (clamped_at && clamped_at[k]) {
                         off = clamped_at[k];
                     } else if (scratch && clamped_at) {
-                        // Batch all kind-2 K_INDIRECTs across barrier-free compute dispatches,
-                        // texture-only barriers (K_BARRIER_NO_IND), and texture-only UAV clears,
-                        // cutting redundant clamp + MTLFence compute encoder splits.
+                        // Batch indirect dispatches only until a command can write
+                        // a later argument or count buffer. A buffer-writing
+                        // indirect dispatch can still have its own records clamped.
                         u64 n_jobs = 0;
                         for (u64 si = at, sk = k; si < a->words;) {
                             u64 sh = w[si], sl = (sh >> 16) & 0xffff, skind = sh & 0xffff;
@@ -4710,7 +4715,8 @@ static NTSTATUS submit(void *p)
                             if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
                                 if (!clamped_at[sk] && w[si + 5] && w[si + 2]) n_jobs++;
                                 sk++;
-                            } else if ((skind == K_DISPATCH && sl == 12)
+                                if (dispatch_may_write_buffers(sh)) break;
+                            } else if ((skind == K_DISPATCH && sl == 12 && !dispatch_may_write_buffers(sh))
                                        || (skind == K_BARRIER && (sh & K_BARRIER_NO_IND) != 0)
                                        || (skind == K_CLEAR_UAV && sl == 8 && w[si + 1] >= 1)) {
                                 // Cannot modify indirect argument buffers: safe to look past.
@@ -4749,7 +4755,8 @@ static NTSTATUS submit(void *p)
                                         clamped_at[sk] = out_off;
                                     }
                                     sk++;
-                                } else if ((skind == K_DISPATCH && sl == 12)
+                                    if (dispatch_may_write_buffers(sh)) break;
+                                } else if ((skind == K_DISPATCH && sl == 12 && !dispatch_may_write_buffers(sh))
                                            || (skind == K_BARRIER && (sh & K_BARRIER_NO_IND) != 0)
                                            || (skind == K_CLEAR_UAV && sl == 8 && w[si + 1] >= 1)) {
                                     // Cannot modify indirect argument buffers: keep scanning.
