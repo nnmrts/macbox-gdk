@@ -383,6 +383,9 @@ pub fn run(root: &Path, cfg: Config, o: Options) -> Result<()> {
     let game = Game::new(root);
     let out = o.out.clone().unwrap_or_else(|| game.out.join("suite").join(stamp("+%Y%m%d-%H%M%S")));
     std::fs::create_dir_all(&out)?;
+    // The suite page knows a run is still going by this pid, also for a run
+    // started from the command line.
+    std::fs::write(out.join("pid"), format!("{}\n", std::process::id()))?;
     let log = std::fs::OpenOptions::new().create(true).append(true).open(out.join("progress.log"))?;
     let spots: Vec<Spot> = spots
         .into_iter()

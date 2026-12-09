@@ -286,7 +286,11 @@ fn active_id(state: &State) -> Option<String> {
     let mut guard = state.active.lock().unwrap_or_else(|e| e.into_inner());
     let ended = match guard.as_ref() {
         Some(a) => !alive(a.pid),
-        None => return None,
+        // A run started from the command line after this server.
+        None => {
+            *guard = adopt(&state.base);
+            return guard.as_ref().map(|a| a.id.clone());
+        }
     };
     if ended {
         *guard = None;
