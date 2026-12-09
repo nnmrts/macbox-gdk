@@ -1,8 +1,11 @@
-//! `MACBOX_SHADER_REPLACE=<folder>`: hand-written replacements for title
-//! programs, chosen by the program's hash (the 16 hex digits of `shader
-//! translated` lines). Off unless the variable is set.
+//! Hand-written replacements for title programs, chosen by the program's
+//! hash (the 16 hex digits of `shader translated` lines). By default the
+//! built-in set: `shaders/replace/<hash>.<stage>.hlsl`, compiled at build
+//! time with the helper DXC (`build.rs`; a build without it has none).
+//! `MACBOX_SHADER_REPLACE=<folder>` takes the folder's files instead, and
+//! `MACBOX_SHADER_REPLACE=0` turns replacements off.
 //!
-//! The folder holds `<hash>.<stage>.dxil` (`stage`: `compute`, `pixel`,
+//! A folder holds `<hash>.<stage>.dxil` (`stage`: `compute`, `pixel`,
 //! `vertex` or `mesh`), a DXIL container compiled with dxc (`cs_6_6` and the
 //! like, entry `main`). Only the code is replaced: the program is still
 //! translated (or taken from the shader cache, which never holds a
@@ -83,13 +86,40 @@ fn count_files(dir: &Path) -> std::io::Result<usize> {
         .count())
 }
 
+#[cfg(windows)]
+include!(concat!(env!("OUT_DIR"), "/replacements.rs"));
+
+/// Where replacements come from, decided once (and logged then).
+#[cfg(windows)]
+enum Source {
+    Off,
+    BuiltIn,
+    Folder(PathBuf),
+}
+
+#[cfg(windows)]
+fn source() -> &'static Source {
+    static SOURCE: OnceLock<Source> = OnceLock::new();
+    SOURCE.get_or_init(|| match std::env::var_os("MACBOX_SHADER_REPLACE").filter(|v| !v.is_empty()) {
+        Some(v) if v == "0" => {
+            tracing::info!("MACBOX_SHADER_REPLACE=0: no replacement shaders");
+            Source::Off
+        }
+        Some(_) => folder().map_or(Source::Off, |d| Source::Folder(d.to_owned())),
+        None => {
+            tracing::info!(programs = BUILT.len(), "replacement shaders: the built-in set");
+            Source::BuiltIn
+        }
+    })
+}
+
 /// The folder `MACBOX_SHADER_REPLACE` names, read once; the line saying so
 /// is logged then.
 #[cfg(windows)]
 fn folder() -> Option<&'static Path> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
     DIR.get_or_init(|| {
-        let dir = PathBuf::from(std::env::var_os("MACBOX_SHADER_REPLACE").filter(|v| !v.is_empty())?);
+        let dir = PathBuf::from(std::env::var_os("MACBOX_SHADER_REPLACE").filter(|v| !v.is_empty() && v != "0")?);
         match count_files(&dir) {
             Ok(files) => {
                 tracing::info!(dir = %dir.display(), files, "MACBOX_SHADER_REPLACE: replacement shaders by hash");
@@ -109,7 +139,18 @@ fn folder() -> Option<&'static Path> {
 /// program replaced, or per file refused.
 #[cfg(windows)]
 pub(crate) fn replacement(hash: &str, stage: &str) -> Option<Vec<u8>> {
-    match replacement_in(folder()?, hash, stage) {
+    let found = match source() {
+        Source::Off => return None,
+        Source::BuiltIn => {
+            let &(_, _, bytes) = BUILT.iter().find(|(h, s, _)| *h == hash && *s == stage)?;
+            match refusal(bytes) {
+                None => Ok(Some((PathBuf::from(format!("built-in {}", file_name(hash, stage))), bytes.to_vec()))),
+                Some(why) => Err(format!("built-in {}: {why}", file_name(hash, stage))),
+            }
+        }
+        Source::Folder(dir) => replacement_in(dir, hash, stage),
+    };
+    match found {
         Ok(Some((path, bytes))) => {
             tracing::info!(
                 hash,
