@@ -3,12 +3,15 @@
 //! their tests; results go to `$GAME_OUT/suite/<time>/`. `suite ratchet`
 //! compares a run with the baseline of accepted main runs. `suite ui` serves a
 //! local page to choose spots and tests, start runs and read their results.
+//! `suite share` and `suite rigs` share a run's summary line with the
+//! Sommelier hub and gather the shared lines into a table of Macs.
 
 pub mod config;
 mod checks;
 pub(crate) mod game;
 mod load;
 mod ratchet;
+mod rigs;
 mod run;
 mod ui;
 
@@ -72,6 +75,23 @@ pub enum Cmd {
     /// Print the running game's state: gameplay, idle, scripted, pause,
     /// photo-ui or photo.
     State,
+    /// Send a run's one-line summary (machine, commit, fps per spot, passes)
+    /// to the Sommelier hub, topic `rigs`.
+    Share {
+        /// The run folder (default: the newest under $GAME_OUT/suite).
+        #[arg(long)]
+        run: Option<PathBuf>,
+        /// Only print the line.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Print a Markdown table of the shared lines: fps per chip and spot.
+    Rigs {
+        /// Read the lines from this file (`-`: stdin) instead of
+        /// `sommelier log --topic rigs --json`.
+        #[arg(long)]
+        from: Option<PathBuf>,
+    },
 }
 
 pub fn main(root: &Path, cmd: Cmd) -> Result<()> {
@@ -84,6 +104,8 @@ pub fn main(root: &Path, cmd: Cmd) -> Result<()> {
         Cmd::Ratchet { cmd } => ratchet::main(root, cmd),
         Cmd::Override { file, base } => ratchet::override_main(root, &file, &base),
         Cmd::Ui { port } => ui::serve(root, port),
+        Cmd::Share { run, dry_run } => rigs::share(run, dry_run),
+        Cmd::Rigs { from } => rigs::rigs(from),
         Cmd::State => {
             println!("{}", game::Game::new(root).state()?);
             Ok(())

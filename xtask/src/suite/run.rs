@@ -12,6 +12,7 @@ use super::checks::{self, Img};
 use super::config::{Config, Spot, Test};
 use super::game::{self, Game};
 use super::load;
+use super::rigs;
 
 pub struct Options {
     pub spots: Option<Vec<String>>,
@@ -470,6 +471,12 @@ pub fn run(root: &Path, cfg: Config, o: Options) -> Result<()> {
             "launch": o.launch, "env": o.env.join(" "),
         }),
     };
+    // The machine, commit and suite version, for `suite share`.
+    let (commit, dirty) = rigs::commit(root);
+    run.results["machine"] = rigs::machine();
+    run.results["commit"] = json!(commit);
+    run.results["dirty"] = json!(dirty);
+    run.results["suite_version"] = json!(rigs::suite_version(root));
     run.save();
     let res: Result<()> = (|| {
         if o.launch {
@@ -487,6 +494,13 @@ pub fn run(root: &Path, cfg: Config, o: Options) -> Result<()> {
             bail!("no game running (start one, or choose a fresh launch)");
         }
         run.results["run_dir"] = json!(run.game.run_dir()?.display().to_string());
+        // The game picture's size on screen (points, without the title bar).
+        if let Some([w, h]) = run.game.sh("picture_rect").ok().and_then(|r| {
+            let v: Vec<u64> = r.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            (v.len() == 4).then(|| [v[2], v[3]])
+        }) {
+            run.results["machine"]["window"] = json!(format!("{w}x{h}"));
+        }
         run.save();
         // The FPS overlay out of every picture (back on at the end).
         match run.game.ask("hud off", "hud ") {

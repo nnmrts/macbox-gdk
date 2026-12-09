@@ -40,13 +40,16 @@ The pieces:
 	- "Reset noise baseline". This box is never saved and unticks itself once a run starts.
 - `cargo xtask suite list`: the spots and tests with their enabled flags and limits. It only reads the config.
 - `cargo xtask suite state`: prints the running game's state (see below).
+- `cargo xtask suite share [--run DIR] [--dry-run]`: builds one line from a run (default: the newest folder under `$GAME_OUT/suite` with a `results.json`) and sends it to the Sommelier hub with `sommelier send CHAT "<line>" --topic rigs`. The line holds the chip, RAM, macOS, window size, short commit, suite version, each spot's sanity fps and the passes (`info` tests are not counted). `--dry-run` only prints it.
+	- It needs the `sommelier` client on PATH, `SOMMELIER_URL` and `SOMMELIER_TOKEN_FILE` (see [sommelier.md](sommelier.md)). Without them it prints the line, says what is missing and exits non-zero.
+- `cargo xtask suite rigs [--from FILE]`: prints a Markdown table of the shared lines, read from `sommelier log --topic rigs --json` or from a file (`-`: stdin). One row per chip and commit (the newest line), one column per spot's fps.
 
 The page keeps its selection in `$GAME_OUT/suite/selection.json`. Tests added to `spots.toml` later start from their `enabled` flag. `$GAME_OUT` defaults to `~/Library/Caches/macbox-gdk/game`.
 
 ### Results
 
 Each run gets `$GAME_OUT/suite/<YYYYMMDD-HHMMSS>/`:
-- `results.json`: the run's state (`running`, `done`, `error`, `stopped`), the baseline it used, and per spot and test: status, value, note, limits and frames.
+- `results.json`: the run's state (`running`, `done`, `error`, `stopped`), the baseline it used, and per spot and test: status, value, note, limits and frames. Also `machine` (chip, CPU and GPU cores, RAM, macOS version and build, main display, the game window's picture size), `commit` and `dirty`, and `suite_version` (the start of spots.toml's SHA-256).
 - `progress.log`: one timestamped line per step. This is the file to follow live.
 - `console.log`: the run process's own output (panics, clap errors). Only runs started from the page have it.
 - `pid`: the run's process id. Only runs started from the page have it.
