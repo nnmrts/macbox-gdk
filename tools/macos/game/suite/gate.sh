@@ -125,6 +125,12 @@ while [ -n "$(busy)" ]; do
 	echo "${MACBOX_GATE_SECS:-1500}" > "$LOCK/secs"
 done
 
+# A Wine session left over from an earlier run (an orphaned winedevice.exe)
+# makes every new launch in the same prefix hang without a window: end it.
+# Only this prefix; Wine apps in other prefixes are not touched.
+ws=$(dirname "${WINE:-$ROOT/target/wine-cx/bin/wine}")/wineserver
+[ -x "$ws" ] && WINEPREFIX=${WINEPREFIX:-$HOME/Library/Caches/macbox-gdk/wineprefix} "$ws" -k 2>/dev/null
+
 # From here on the game is ours: close it however the run ends.
 trap 'sh "$ROOT/tools/macos/game/stop.sh" >/dev/null 2>&1; release' EXIT
 
