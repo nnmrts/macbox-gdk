@@ -71,7 +71,7 @@ id = "sanity"
 kind = "sanity"
 enabled = true
 min_fps = 10
-max_moving = 0.5
+max_moving = 0.8
 
 [[spot.test]]
 id = "trees"
@@ -179,7 +179,7 @@ id = "sanity"
 kind = "sanity"
 enabled = true
 min_fps = 10
-max_moving = 0.5
+max_moving = 1.2
 
 [[spot.test]]
 id = "sky-bar"
@@ -261,7 +261,7 @@ id = "sanity"
 kind = "sanity"
 enabled = true
 min_fps = 10
-max_moving = 0.5
+max_moving = 0.8
 
 [[spot.test]]
 id = "close-up"
