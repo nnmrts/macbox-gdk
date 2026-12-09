@@ -76,7 +76,7 @@ mod tests {
         std::fs::write(&path, "Left unknown").unwrap();
         assert!(live.poll(start + 4 * POLL_INTERVAL).is_empty());
         std::fs::write(&path, "k").unwrap();
-        assert_eq!(live.poll(start + 5 * POLL_INTERVAL), &[b'K']);
+        assert_eq!(live.poll(start + 5 * POLL_INTERVAL), b"K");
         std::fs::remove_file(path).unwrap();
         assert!(live.poll(start + 6 * POLL_INTERVAL).is_empty());
     }
