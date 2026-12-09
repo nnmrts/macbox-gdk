@@ -1,6 +1,7 @@
 //! Repository maintenance. Run with `cargo xtask <command>`.
 
 mod gdk_slots;
+mod names;
 mod policy;
 mod suite;
 mod wide_stores;
@@ -48,6 +49,23 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// The system functions the game asked for that we do not implement
+    /// yet, from its run logs, sorted by Apple's on-device model (`fm`)
+    /// into a Markdown list.
+    Names {
+        /// How many of the newest run folders to read.
+        #[arg(long, default_value_t = 10)]
+        runs: usize,
+        /// List the names and the prompts for `fm` without calling it.
+        #[arg(long)]
+        dry_run: bool,
+        /// Write the Markdown here instead of to stdout.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Seconds to wait for the run lock (a game run holds it) before giving up.
+        #[arg(long, default_value_t = 1800)]
+        wait: u64,
+    },
     /// The game test suite (macOS): `suite run`, `suite ui`, `suite list`.
     Suite {
         #[command(subcommand)]
@@ -63,6 +81,7 @@ fn main() -> Result<()> {
         Cmd::GdkSlots { header } => gdk_slots::run(&root, &header),
         Cmd::Game { args } => game(&root, &args),
         Cmd::Suite { cmd } => suite::main(&root, cmd),
+        Cmd::Names { runs, dry_run, out, wait } => names::run(names::Args { runs, dry_run, out, wait }),
         Cmd::InstallHooks => {
             let status = Command::new("git")
                 .args(["config", "core.hooksPath", ".githooks"])

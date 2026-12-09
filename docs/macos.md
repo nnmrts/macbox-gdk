@@ -204,6 +204,15 @@ When no physical controller is connected, keyboard + mouse drive a virtual Xbox 
 
 `cargo xtask suite ui` serves a local page that drives the running game to fixed spots and measures known rendering bugs there; see [suite.md](suite.md).
 
+## Missing System Functions
+
+`cargo xtask names [--runs N] [--dry-run] [--out FILE] [--wait SECS]` lists the system functions the game asked for that MacBox does not implement yet, as Markdown:
+- It reads `renderer.log` in the newest N run folders under `$GAME_OUT/runs` (default 10). It picks up unbound imports (`missing dll!symbol`), `unimplemented import called`, `GetProcAddress: not implemented` and by ordinal, `runtime method not implemented`, `runtime API area not implemented`, `... is missing from the host ...`, and other warnings that say `not implemented`, `unimplemented` or `unknown interface`.
+- Each name not yet in `~/Library/Caches/macbox-gdk/fm-names.json` goes to Apple's on-device model (`fm respond` with a structured-output schema, six names per call). The model guesses an area, a one-sentence purpose, a priority and its confidence. The list is grouped by area and sorted by priority, then by how often the name was logged. Every model field is marked as a guess.
+- `fm` shares the Neural Engine with the game's upscaler, so it only runs while holding Sommelier's run lock (`$SOMMELIER_RUNS/.lock`, by default `~/projects/swarm/sommelier-runs/.lock`, label `fm-names`). It also waits while the game is running. After `--wait` seconds (default 1800) it gives up and prints the names without guesses.
+- If `fm` is missing or fails (license not agreed, quota), the names are listed unclassified with the reason. Answers that do not parse are counted in the output.
+- `--dry-run` lists the names and the prompts without calling `fm`.
+
 ## Running Tests Under Wine
 
 ```bash

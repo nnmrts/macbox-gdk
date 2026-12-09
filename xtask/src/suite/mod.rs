@@ -5,7 +5,7 @@
 
 pub mod config;
 mod checks;
-mod game;
+pub(crate) mod game;
 mod run;
 mod ui;
 
