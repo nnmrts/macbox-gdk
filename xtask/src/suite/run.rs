@@ -11,10 +11,12 @@ use serde_json::{Value, json};
 use super::checks::{self, Img};
 use super::config::{Config, Spot, Test};
 use super::game::{self, Game};
+use super::load;
 
 pub struct Options {
     pub spots: Option<Vec<String>>,
     pub tests: Option<Vec<String>>,
+    pub all_tests: bool,
     pub launch: bool,
     pub stop: bool,
     pub baseline: bool,
@@ -30,6 +32,8 @@ struct Run {
     /// The grey change beyond which a pixel counts as moving: 3 sigma of the
     /// noise baseline.
     cut: f64,
+    /// Other processes' CPU beyond which a test is contended.
+    contended_cpu: f64,
 }
 
 fn now() -> String {
@@ -393,18 +397,32 @@ impl Run {
                 here = if r.is_ok() { want } else { ([f64::NAN; 3], 0.0, [99, 0], [f64::NAN; 7]) };
                 r
             };
+            // The machine's load right before the test and during it.
+            let mut load = None;
             let mut r = match moved {
-                Ok(()) => self.test(&place, t, &folder),
+                Ok(()) => {
+                    let own = std::process::id();
+                    let before = load::sample(own);
+                    let sampler = load::Sampler::start(own);
+                    let r = self.test(&place, t, &folder);
+                    load = Some(load::record(&before, &sampler.finish(), self.contended_cpu));
+                    r
+                }
                 Err(e) => Err(e.context("getting to the test's place")),
             }.unwrap_or_else(|e| json!({"status": "error", "note": format!("{e:#}"), "frames": []}));
             r["id"] = json!(t.id);
             r["name"] = json!(t.title());
             r["kind"] = json!(t.kind);
             r["limits"] = json!({"min": t.min.or(t.min_fps), "max": t.max, "max_moving": t.max_moving});
-            self.say(format!("    {}: value {} {}", r["status"].as_str().unwrap_or("?"), r["value"], r["note"].as_str().unwrap_or("")));
+            let short = load.as_ref().map(|l| format!(" [{}]", load::short(l))).unwrap_or_default();
+            if let Some(l) = load {
+                r["load"] = l;
+            }
+            self.say(format!("    {}: value {} {}{short}", r["status"].as_str().unwrap_or("?"), r["value"], r["note"].as_str().unwrap_or("")));
             if let Some(a) = self.results["spots"][idx]["tests"].as_array_mut() {
                 a.push(r);
             }
+            self.results["load"] = load::summary(&self.results);
             self.save();
         }
         self.results["spots"][idx]["state"] = json!("done");
@@ -432,6 +450,10 @@ pub fn run(root: &Path, cfg: Config, o: Options) -> Result<()> {
                 for t in &mut s.tests {
                     t.enabled = w.contains(&format!("{}:{}", s.id, t.id));
                 }
+            } else if o.all_tests {
+                for t in &mut s.tests {
+                    t.enabled = true;
+                }
             }
             s
         })
@@ -442,6 +464,7 @@ pub fn run(root: &Path, cfg: Config, o: Options) -> Result<()> {
         out,
         log,
         cut: f64::NAN,
+        contended_cpu: load::contended_cpu(),
         results: json!({
             "started": stamp("+%Y-%m-%d %H:%M:%S"), "state": "running", "spots": [],
             "launch": o.launch, "env": o.env.join(" "),
@@ -509,6 +532,21 @@ pub fn run(root: &Path, cfg: Config, o: Options) -> Result<()> {
     }
     run.results["finished"] = json!(stamp("+%Y-%m-%d %H:%M:%S"));
     run.save();
+    let l = &run.results["load"];
+    if !l.is_null() {
+        let f = |v: &Value| v.as_f64().map_or("?".into(), |x| format!("{x}"));
+        let line = format!(
+            "load: others avg {}% peak {}%, load1 peak {}, memory free min {}%, gpu peak {}%, contended {} of {} tests",
+            f(&l["others_avg"]),
+            f(&l["others_peak"]),
+            f(&l["load1_peak"]),
+            f(&l["mem_free_min"]),
+            f(&l["gpu_peak"]),
+            l["contended"].as_array().map_or(0, Vec::len),
+            l["tests"]
+        );
+        run.say(line);
+    }
     run.say("end");
     Ok(())
 }

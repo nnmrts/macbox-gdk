@@ -6,6 +6,18 @@
 # 1 when a test failed or errored or the run broke; 2 when it refused to run
 # (a setup error).
 #
+# With MACBOX_SUITE_RATCHET=1 it runs every test of the chosen spots (or
+# MACBOX_SUITE_TESTS) and `cargo xtask suite ratchet check` decides instead:
+# 0 when no test is worse than the baseline of accepted main runs, and the
+# run then joins the baseline (`ratchet accept`); 1 when a test got worse; a
+# refusal (2) when a test errored, the run broke off or the machine was busy
+# (docs/suite.md, "The ratchet").
+#
+# The owner's override: a line `<sha> [comment]` in the override file
+# ($SOMMELIER_RUNS/landing.override) naming a commit of the batch makes the
+# gate run the suite as usual but pass (the ratchet accepts the run); a line
+# `<sha> skip [comment]` passes without running it.
+#
 # Meant as Sommelier's repository check (docs/sommelier.md):
 #   SOMMELIER_REPO_CHECK='sh tools/macos/game/suite/gate.sh'
 #
@@ -33,6 +45,14 @@
 #   MACBOX_SUITE_TESTS   tests as spot:test, comma-separated (default: the
 #                        enabled tests)
 #   MACBOX_SUITE_ENV     extra launch environment, "VAR=value ..."
+#   MACBOX_SUITE_RATCHET=1  judge by the ratchet (above)
+#   MACBOX_SUITE_BASELINE   the ratchet's baseline file
+#                        ($SOMMELIER_RUNS/suite-baseline.json)
+#   MACBOX_SUITE_OVERRIDE   the owner's override file
+#                        ($SOMMELIER_RUNS/landing.override)
+#   MACBOX_GATE_BASE     where the batch starts for the override (origin/main)
+#   MACBOX_SUITE_CONTENDED_CPU  other processes' CPU (percent of one core)
+#                        above which a test counts as contended (200)
 #   MACBOX_GATE_SECS     the run time written to the lock for Sommelier's
 #                        watchdog (1500)
 #   GAME_OUT             as in ../lib.sh; results and frames go to
@@ -65,6 +85,41 @@ game_running() {
 [ -n "${SOMMELIER_RUNS:-}" ] || refuse "SOMMELIER_RUNS is not set (the folder of Sommelier's run lock)"
 command -v jq >/dev/null || refuse "jq is missing (it reads results.json)"
 LOCK=$SOMMELIER_RUNS/.lock
+RATCHET=${MACBOX_SUITE_RATCHET:-0}
+BASELINE=${MACBOX_SUITE_BASELINE:-$SOMMELIER_RUNS/suite-baseline.json}
+OVERRIDE=${MACBOX_SUITE_OVERRIDE:-$SOMMELIER_RUNS/landing.override}
+
+xtask() {
+	(cd "$ROOT" && cargo run --quiet --package xtask -- "$@")
+}
+
+# The commit being gated, for the lander log (the sha to name in the
+# override file).
+echo "macbox-gate: gating $(git -C "$ROOT" rev-parse HEAD 2>/dev/null)"
+over=none
+if [ -s "$OVERRIDE" ]; then
+	over=$(xtask suite override --file "$OVERRIDE" --base "${MACBOX_GATE_BASE:-origin/main}" 2>&1 | tail -1)
+	case $over in
+	run\ * | skip\ * | none) ;;
+	*)
+		echo "suite: could not read the override file: $over" | relay
+		over=none
+		;;
+	esac
+fi
+case $over in
+skip\ *)
+	echo "macbox-gate: overridden by owner for ${over#skip } (suite not run)"
+	exit 0
+	;;
+esac
+
+# The owner's override for a run that does not pass: say so and pass.
+overridden() {
+	[ "$RATCHET" = 1 ] && [ -s "${R:-}" ] && xtask suite ratchet accept "$R" --baseline "$BASELINE" 2>&1 | relay
+	echo "macbox-gate: overridden by owner for ${over#run }"
+	exit 0
+}
 
 POLL=${MACBOX_GATE_POLL:-60}
 
@@ -139,24 +194,31 @@ mkdir -p "$OUT"
 cd "$ROOT" || exit 1
 set -- suite run --launch --out "$OUT"
 [ -n "${MACBOX_SUITE_SPOTS:-}" ] && set -- "$@" --spots "$MACBOX_SUITE_SPOTS"
-[ -n "${MACBOX_SUITE_TESTS:-}" ] && set -- "$@" --tests "$MACBOX_SUITE_TESTS"
+if [ -n "${MACBOX_SUITE_TESTS:-}" ]; then
+	set -- "$@" --tests "$MACBOX_SUITE_TESTS"
+elif [ "$RATCHET" = 1 ]; then
+	set -- "$@" --all-tests
+fi
 [ -n "${MACBOX_SUITE_ENV:-}" ] && set -- "$@" --env "$MACBOX_SUITE_ENV"
 # Build the game first: the suite's launch builds too, but inside its wait for
 # the game window, which a cold build in a fresh checkout outlasts.
 if ! cargo build --quiet --release -p gdk-run --features diagnostics --target x86_64-pc-windows-gnullvm > "$OUT/build.log" 2>&1; then
 	echo "suite: the game build failed, last lines of $OUT/build.log:"
 	tail -5 "$OUT/build.log" | cut -c1-200 | relay
+	[ "$over" != none ] && overridden
 	exit 1
 fi
+R=$OUT/results.json
 if ! cargo run --quiet --package xtask -- "$@" > "$OUT/gate.log" 2>&1; then
 	echo "suite: the run itself failed, last lines of $OUT/gate.log:"
 	tail -5 "$OUT/gate.log" | cut -c1-200 | relay
+	[ "$over" != none ] && overridden
 	exit 1
 fi
 
-R=$OUT/results.json
 [ -s "$R" ] || {
 	echo "suite: no results.json in $OUT"
+	[ "$over" != none ] && overridden
 	exit 1
 }
 jq -r '
@@ -169,12 +231,34 @@ jq -r '
 	| def n(s): $t | map(select(.status == s)) | length;
 	"suite \(.state // "unknown"): \(n("pass")) pass, \(n("fail")) fail, \(n("error")) error, \(n("info")) info",
 	(.error // empty | "  run error: \(tostring | gsub("\n"; " ") | .[0:200])"),
+	(.load // empty | "  load: others avg \(.others_avg // "?")% peak \(.others_peak // "?")%, load1 peak \(.load1_peak // "?"), memory free min \(.mem_free_min // "?")%, gpu peak \(.gpu_peak // "?")%, contended \(.contended | length) of \(.tests)"),
 	($t[] | select(.status != "pass" and .status != "info")
 		| "  \(.status // "?" | ascii_upcase) \(.full) value \(.value // "none")"
 		+ (limits | if . == "" then "" else " (\(.))" end)
 		+ ((.note // "") | tostring | if . == "" then "" else ": \(gsub("\n"; " ") | .[0:160])" end))
 ' "$R" | relay
 echo "  results and frames: $OUT"
-jq -e '.state == "done"
-	and ([.spots[]?.tests[]?] | length > 0)
-	and all(.spots[]?.tests[]?; .status == "pass" or .status == "info")' "$R" >/dev/null
+
+if [ "$RATCHET" != 1 ]; then
+	jq -e '.state == "done"
+		and ([.spots[]?.tests[]?] | length > 0)
+		and all(.spots[]?.tests[]?; .status == "pass" or .status == "info")' "$R" >/dev/null
+	rc=$?
+	[ $rc != 0 ] && [ "$over" != none ] && overridden
+	[ "$over" != none ] && echo "macbox-gate: overridden by owner for ${over#run } (passed anyway)"
+	exit $rc
+fi
+
+xtask suite ratchet check "$R" --baseline "$BASELINE" > "$OUT/ratchet.log" 2>&1
+rc=$?
+relay < "$OUT/ratchet.log"
+[ $rc != 0 ] && [ "$over" != none ] && overridden
+case $rc in
+0)
+	xtask suite ratchet accept "$R" --baseline "$BASELINE" 2>&1 | relay
+	[ "$over" != none ] && echo "macbox-gate: overridden by owner for ${over#run } (passed anyway)"
+	exit 0
+	;;
+11) refuse "the suite could not be judged: $(sed -n 's/^ratchet: could not judge: //p' "$OUT/ratchet.log" | tail -1 | cut -c1-300)" ;;
+*) exit 1 ;;
+esac

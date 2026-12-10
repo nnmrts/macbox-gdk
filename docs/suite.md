@@ -19,6 +19,8 @@ The pieces:
 	- `run.rs`: one run.
 	- `game.rs`: driving the game.
 	- `checks.rs`: the image measures.
+	- `load.rs`: the machine load around each test.
+	- `ratchet.rs`: the gate's baseline of accepted main runs, and the owner's override.
 	- `ui.rs` and `ui.html`: the web page.
 - `tools/macos/game/suite/spots.toml`: the spots, their tests and limits, and the noise baseline's place. Its header documents every field and test kind.
 - `tools/macos/game/lib.sh`: shell helpers the suite calls, such as `set_cam`, `game_shot`, `picture_rect` and `final_cam`.
@@ -57,6 +59,43 @@ Each run gets `$GAME_OUT/suite/<YYYYMMDD-HHMMSS>/`:
 `$GAME_OUT/suite/baseline/` holds the current noise baseline: `noise.json` (sigma, cut, moving share, when, where), `frames/0..2/`, and `motion.png`.
 
 A test's status is `pass` or `fail` against its `min` / `max`. It is `info` when it has neither, and `error` when it produced no value. `sanity` sets its own status (see below).
+
+### Machine load
+
+Every test records the machine's load in `load`: `before` (one sample right before the test) and `during` (a sample every 1.5 s while it runs: `avg`, `peak` and `samples`). Each holds the 1-minute load average (`load1`), CPU in percent of one core (`cpu_total`, `cpu_game` for `gdk-run.exe`, `cpu_others` with the busiest three in `top`), free memory in percent (`mem_free`, from `memory_pressure -Q`) and GPU utilisation (`gpu`, from `ioreg`'s "Device Utilization %", left out when absent). CPU is ps's `%cpu`, which macOS averages over the last minute or so. "Others" leaves out the game, Wine's helpers, the window server (the game drives it) and the suite's own processes.
+
+A test is `contended` when others used more than `MACBOX_SUITE_CONTENDED_CPU` (percent of one core, default 200) on average during it. An idle desktop with a terminal, a browser and the usual daemons already sums to about 100 %, so the default is two cores. The progress log shows `[load before 3.1 / during 4.2 (others 35%)]` after each test, with the busiest others when contended. The run's `load` sums it up (`others_avg`, `others_peak`, `load1_peak`, `mem_free_min`, `gpu_peak`, and the `contended` tests), and its last progress line and the gate's summary print that.
+
+### The ratchet
+
+The gate's other mode (`MACBOX_SUITE_RATCHET=1`): instead of fixed limits, a change may land only if no test got worse than on main. Today's tests that fail always or now and then can then stay in the gate: only getting worse than they already are blocks.
+
+- **The baseline** is a file on this Mac, not in the repository, since fps and noise are machine-specific. The gate uses `$SOMMELIER_RUNS/suite-baseline.json`; the commands default to `$MACBOX_SUITE_BASELINE`, else that file when `SOMMELIER_RUNS` is set, else `$GAME_OUT/suite/ratchet-baseline.json`. Per test (`spot:test`) it keeps the last 10 values of each metric (the window) and the last 10 statuses, all from accepted runs.
+- **Metrics:** `sanity` has two, `fps` (judged by `min_fps`: higher is better) and `moving` (judged by `max_moving`: lower is better). Every other kind has `value`: lower is better with a `max`, higher with a `min`, leaving the range either way with both. A test with neither (an `info` test, `water_probe`) is judged by its status only.
+- **Worse** means one of:
+	- A metric lies beyond the worst baseline value by more than the margin. The margin is the baseline's spread (highest minus lowest value) times a factor, at least 2 % of the worst value. The factor is 1 with 8 or more values, 1.5 with 6-7, 2 with 5, 3 with 4 and 6 with 3: the worst of few values sits close to the middle, so a small window needs a wider margin. With normally scattered values, an unchanged run lands beyond it about once in 250-1000 per metric; a fixed 10 % of the spread would block an unchanged run once in eight per metric with 5 values, so nearly every run of a suite with 20 metrics. `ratchet_margin` in `spots.toml` sets a fixed margin per test instead.
+	- The test fails although it passed in every baseline run (at least 3). A test that fails now and then in the baseline may fail; its values still count.
+- **Not judged:** with fewer than 3 baseline values a metric is still learning; a test without a baseline entry is new. Both pass, and accepting the run records them. A test marked contended (see Machine load) is reported as "contended, not judged" and never accepted. Baseline tests the run did not have are listed as "not run".
+- **Could not judge** (exit 11, the gate refuses so the lander retries): a test errored, the run did not finish, or more than a quarter of the tests were contended ("machine busy"). A worse test still wins over that.
+- **Getting better:** accepting pushes the oldest values out, so once a fix has filled the window, the baseline is the fixed level. A regression within the margin is accepted too and moves the baseline, a step at most a margin wide.
+
+Commands:
+- `cargo xtask suite ratchet check <results.json> [--baseline F]`: one line per metric (test, value, baseline range with run count and margin, verdict), then a summary. Exit 0: nothing worse; 10: worse; 11: could not judge.
+- `cargo xtask suite ratchet accept <results.json>... [--baseline F] [--window N]`: adds finished runs (several to seed). A file accepted before is skipped; errored and contended tests are left out.
+- `cargo xtask suite ratchet show [--baseline F]`: the baseline.
+- `cargo xtask suite run --all-tests`: every test of the chosen spots, enabled or not. The gate uses it in ratchet mode unless `MACBOX_SUITE_TESTS` is set.
+
+In ratchet mode the gate runs the suite, then `ratchet check`. On exit 0 it accepts the run and passes. The run is accepted before the lander pushes, so a batch that passes the gate but then fails to push still joined the baseline. The gate cannot see the push; such a run measured main plus the batch, which is close enough.
+
+To seed: run the full suite on main two or three times (`cargo xtask suite run --launch --stop --all-tests --spots ...`), then accept those runs at once.
+
+### The owner's override
+
+The owner can always land a batch the gate blocks. The override file (`$SOMMELIER_RUNS/landing.override`, or `$MACBOX_SUITE_OVERRIDE`) holds one line per override; only someone with access to this Mac can write it:
+- `<sha> [comment]`: the gate still runs the suite (the results are kept), prints `macbox-gate: overridden by owner for <sha>` and passes. In ratchet mode it accepts the run, since main then really has those values; otherwise every later batch would be judged against a level main no longer has.
+- `<sha> skip [comment]`: passes without running the suite, and leaves the baseline alone.
+
+The sha is 7 to 40 hex digits; `#` starts a comment line. It matches when it begins the sha of any commit in the batch (from its merge base with `origin/main`, or `MACBOX_GATE_BASE`, to HEAD), or names a commit with the same patch id as one of them, such as a branch's commit before the lander rebased it. The last matching line decides. Every gate run prints `macbox-gate: gating <sha>` with the commit it tests. Delete a line once its batch has landed.
 
 ## How a run goes
 

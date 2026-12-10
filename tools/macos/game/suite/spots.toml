@@ -38,6 +38,12 @@
 #
 # A test can give its own tp, heading, time and cam: it runs there instead
 # (any it leaves out are the spot's).
+#
+# `ratchet_margin` (optional): how far beyond the worst baseline value a
+# value may go before `suite ratchet check` calls it worse, in the value's
+# unit, instead of the computed margin (docs/suite.md, "The ratchet"). One
+# number, or per metric: `ratchet_margin = { fps = 1.0, moving = 0.2 }`
+# (sanity's metrics are fps and moving; every other kind has value).
 
 # The noise baseline: three clips of 30 consecutive frames, 3 s apart, of a
 # calm surface in photo mode

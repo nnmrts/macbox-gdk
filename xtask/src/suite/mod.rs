@@ -1,11 +1,14 @@
 //! `cargo xtask suite`: the game test suite. Visits the spots in
 //! `tools/macos/game/suite/spots.toml` in the running game (macOS) and runs
-//! their tests; results go to `$GAME_OUT/suite/<time>/`. `suite ui` serves a
+//! their tests; results go to `$GAME_OUT/suite/<time>/`. `suite ratchet`
+//! compares a run with the baseline of accepted main runs. `suite ui` serves a
 //! local page to choose spots and tests, start runs and read their results.
 
 pub mod config;
 mod checks;
 pub(crate) mod game;
+mod load;
+mod ratchet;
 mod run;
 mod ui;
 
@@ -24,6 +27,9 @@ pub enum Cmd {
         /// Tests as spot:test, comma-separated (default: the enabled tests).
         #[arg(long, value_delimiter = ',')]
         tests: Option<Vec<String>>,
+        /// Every test of the chosen spots, enabled or not (`--tests` wins).
+        #[arg(long)]
+        all_tests: bool,
         /// Launch a fresh game first instead of using the running one.
         #[arg(long)]
         launch: bool,
@@ -48,6 +54,21 @@ pub enum Cmd {
     },
     /// List the spots and their tests with their enabled flags.
     List,
+    /// The gate's baseline of accepted main runs: `check`, `accept`, `show`.
+    Ratchet {
+        #[command(subcommand)]
+        cmd: ratchet::Cmd,
+    },
+    /// The owner's landing override for the checked-out batch: prints
+    /// `run <sha>`, `skip <sha>` or `none`.
+    Override {
+        /// One commit sha per line, optionally followed by `skip`.
+        #[arg(long)]
+        file: PathBuf,
+        /// Where the batch starts: commits from its merge base with HEAD.
+        #[arg(long, default_value = "origin/main")]
+        base: String,
+    },
     /// Print the running game's state: gameplay, idle, scripted, pause,
     /// photo-ui or photo.
     State,
@@ -55,11 +76,13 @@ pub enum Cmd {
 
 pub fn main(root: &Path, cmd: Cmd) -> Result<()> {
     match cmd {
-        Cmd::Run { spots, tests, launch, stop, baseline, env, out } => {
+        Cmd::Run { spots, tests, all_tests, launch, stop, baseline, env, out } => {
             let cfg = config::load(root)?;
             let env = env.split_whitespace().map(str::to_owned).collect();
-            run::run(root, cfg, run::Options { spots, tests, launch, stop, baseline, env, out })
+            run::run(root, cfg, run::Options { spots, tests, all_tests, launch, stop, baseline, env, out })
         }
+        Cmd::Ratchet { cmd } => ratchet::main(root, cmd),
+        Cmd::Override { file, base } => ratchet::override_main(root, &file, &base),
         Cmd::Ui { port } => ui::serve(root, port),
         Cmd::State => {
             println!("{}", game::Game::new(root).state()?);

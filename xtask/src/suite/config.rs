@@ -104,6 +104,11 @@ pub struct Test {
     pub min: Option<f64>,
     #[serde(default)]
     pub max: Option<f64>,
+    /// The ratchet's margin beyond the worst baseline value, in the value's
+    /// unit, instead of the computed one (`suite ratchet`): one number for
+    /// every metric, or a table per metric (`sanity`: `fps`, `moving`).
+    #[serde(default)]
+    pub ratchet_margin: Option<RatchetMargin>,
     /// Where this test runs instead of the spot's own place, time or camera
     /// (any left out: the spot's).
     #[serde(default)]
@@ -114,6 +119,13 @@ pub struct Test {
     pub time: Option<[u32; 2]>,
     #[serde(default)]
     pub cam: Option<[f64; 7]>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum RatchetMargin {
+    All(f64),
+    Per(std::collections::BTreeMap<String, f64>),
 }
 
 impl Test {
