@@ -20,3 +20,15 @@ Changes to the imported source on December 1, 2026 include store entitlement han
 
 FFmpeg references: [decoder](https://github.com/FFmpeg/FFmpeg/blob/n7.1/libavcodec/wmaprodec.c) and [tables](https://github.com/FFmpeg/FFmpeg/blob/n7.1/libavcodec/wmaprodata.h). These references identify the notices. The exact FFmpeg import revision is unrecorded.
 
+## Credits
+
+This fork builds on [0xjohnnydev/macbox-gdk](https://github.com/0xjohnnydev/macbox-gdk) and [srt54558/macbox-gdk](https://github.com/srt54558/macbox-gdk) and their contributors. Their merged commits keep their authors.
+
+These open upstream pull requests were ported by hand, so their commits here carry the porter's name and only the PR number:
+
+| Commit | Taken from |
+|---|---|
+| `4197240` Masked stores: patch only real instruction starts | [#77](https://github.com/0xjohnnydev/macbox-gdk/pull/77) by [yspreen](https://github.com/yspreen) |
+| `98b8f4c` XUser: every input device belongs to the user | [#76](https://github.com/0xjohnnydev/macbox-gdk/pull/76) by [yspreen](https://github.com/yspreen) |
+| `81ac31c` Logging: write stderr directly | [#60](https://github.com/0xjohnnydev/macbox-gdk/pull/60) by [Ahmet-Dedeler](https://github.com/Ahmet-Dedeler) |
+| `0177ba7` Descriptors: re-mirror slots whose view was cut short | [#71](https://github.com/0xjohnnydev/macbox-gdk/pull/71) by [Alexander-Gerontas](https://github.com/Alexander-Gerontas) |
