@@ -2,7 +2,8 @@
 //! on (`machine` in results.json); `suite share` turns a run into one line
 //! and sends it to the Sommelier hub (topic `rigs`); `suite rigs` reads the
 //! shared lines back and prints a Markdown table; `suite audit` checks a
-//! random sample of them against the owner's own runs.
+//! sample of the lines from Macs like the owner's against the owner's own
+//! runs, and tells only the owner.
 //!
 //! The hub authenticates the sender, so a line is accountable to whoever
 //! sent it, and its commit and suite version let anyone run the same build
@@ -722,9 +723,9 @@ pub fn sample(len: usize, n: usize, seed: u64) -> Vec<usize> {
 #[derive(Debug, PartialEq)]
 pub enum Verdict {
     /// Every test both sides ran agrees on pass or fail.
-    Matches { runs: usize, tests: usize },
-    /// These tests (`spot:test`) disagree with every local run.
-    Differs(Vec<String>),
+    Reproduced { runs: usize, tests: usize },
+    /// These tests (`spot:test`) came out the other way in every local run.
+    NotReproduced(Vec<String>),
     /// No local run to compare with (or none sharing a test).
     NoLocal,
 }
@@ -740,12 +741,12 @@ fn passed(c: char) -> Option<bool> {
 
 /// A line's per-test results against the owner's own runs at the same
 /// commit and suite version. Test positions are read from each local run's
-/// plan (same suite version: same tests per spot). A test differs when it
-/// passed in the line and failed in every local run that ran it, or the
+/// plan (same suite version: same tests per spot). A test is not
+/// reproduced when it passed in the line and failed in every local run that ran it, or the
 /// other way round, so a test that is flaky locally is not held against
 /// the line.
 pub fn compare(line: &[(String, String)], locals: &[Statuses]) -> Verdict {
-    let mut differs = Vec::new();
+    let mut unmatched = Vec::new();
     let mut compared = 0;
     for (spot, chars) in line {
         let n = chars.chars().count();
@@ -754,7 +755,7 @@ pub fn compare(line: &[(String, String)], locals: &[Statuses]) -> Verdict {
         match (all.first(), rows.first()) {
             (None, _) => continue,
             (Some(a), None) => {
-                differs.push(format!("{spot} ({n} tests in the line, {} here)", a.len()));
+                unmatched.push(format!("{spot} ({n} tests in the line, {} here)", a.len()));
                 continue;
             }
             _ => {}
@@ -768,16 +769,16 @@ pub fn compare(line: &[(String, String)], locals: &[Statuses]) -> Verdict {
             compared += 1;
             if !ours.contains(&theirs) {
                 let word = |p: bool| if p { "pass" } else { "fail" };
-                differs.push(format!("{spot}:{} (line {}, here {})", rows[0][i].0, word(theirs), word(!theirs)));
+                unmatched.push(format!("{spot}:{} (line {}, here {})", rows[0][i].0, word(theirs), word(!theirs)));
             }
         }
     }
-    if !differs.is_empty() {
-        Verdict::Differs(differs)
+    if !unmatched.is_empty() {
+        Verdict::NotReproduced(unmatched)
     } else if compared == 0 {
         Verdict::NoLocal
     } else {
-        Verdict::Matches { runs: locals.len(), tests: compared }
+        Verdict::Reproduced { runs: locals.len(), tests: compared }
     }
 }
 
@@ -822,25 +823,71 @@ fn plan_at(root: &Path, commit: &str) -> Option<Value> {
     serde_json::to_value(cfg.spots).ok()
 }
 
-/// `suite audit`: checks `n` randomly chosen shared lines (seeded) against
-/// the owner's own runs at the same commit and suite version. Fails when
-/// any line differs.
-pub fn audit(root: &Path, from: Option<PathBuf>, n: usize, seed: Option<u64>) -> Result<()> {
-    let entries = read_entries(from)?;
-    let seed = seed.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64));
+/// A chip's family: its generation (`M5` of `Apple M5 Pro (12P+6E CPU)`),
+/// which sets the GPU family. None when the name has none.
+pub fn chip_family(chip: &str) -> Option<String> {
+    chip.split(|c: char| !c.is_ascii_alphanumeric())
+        .find(|w| w.len() >= 2 && w.starts_with('M') && w[1..].chars().all(|c| c.is_ascii_digit()))
+        .map(str::to_owned)
+}
+
+/// The major version of a macOS version: 27 of `27.3 (27D60)`.
+pub fn macos_major(v: &str) -> Option<u32> {
+    v.trim().split(['.', ' ']).next()?.parse().ok()
+}
+
+/// Whether a line comes from a Mac comparable with this one (`family`,
+/// `major`): the same chip family and macOS major version. Pass or fail
+/// differ with the GPU family and the OS, so only those lines are audited.
+pub fn comparable(e: &Entry, family: Option<&str>, major: Option<u32>) -> bool {
+    let (Some(f), Some(m)) = (family, major) else { return false };
+    chip_family(&e.chip).as_deref() == Some(f) && e.macos.as_deref().and_then(macos_major) == Some(m)
+}
+
+/// The sample's seed from a public commit: its first 16 hex digits.
+pub fn seed_of(sha: &str) -> Option<u64> {
+    u64::from_str_radix(sha.get(..16)?, 16).ok()
+}
+
+/// `suite audit`: checks `n` shared lines from Macs like this one (same
+/// chip family and macOS major) against the owner's own runs at the same
+/// commit and suite version. The sample is drawn with a seed anyone can
+/// check: the commit `seed_ref` names (default origin/main). The result is
+/// printed here only; nothing is sent.
+pub fn audit(root: &Path, from: Option<PathBuf>, n: usize, seed_ref: &str) -> Result<()> {
+    let mut entries = read_entries(from)?;
+    // A fixed order: by message id where every line has one, else as read.
+    if entries.iter().all(|e| e.id.is_some()) {
+        entries.sort_by_key(|e| e.id);
+    }
+    let sha = output("git", &["rev-parse", "--verify", "--quiet", &format!("{seed_ref}^{{commit}}")], Some(root))
+        .with_context(|| format!("{seed_ref} names no commit here; fetch it, or pass --seed-commit"))?;
+    let seed = seed_of(&sha).with_context(|| format!("{sha} is not a commit sha"))?;
+    let family = sysctl("machdep.cpu.brand_string").as_deref().and_then(chip_family);
+    let major = output("sw_vers", &["-productVersion"], None).as_deref().and_then(macos_major);
+    let here = format!("{} on macOS {}", family.as_deref().unwrap_or("unknown chip"), major.map_or("?".into(), |m| m.to_string()));
+    let (same, other): (Vec<&Entry>, Vec<&Entry>) = entries.iter().partition(|e| comparable(e, family.as_deref(), major));
     let base = game_out().join("suite");
     let local: Vec<(PathBuf, Value, Option<Value>)> =
         runs(&base).into_iter().filter_map(|d| read_run(&d).ok().map(|(r, p)| (d, r, p))).collect();
-    let picked = sample(entries.len(), n, seed);
-    println!("auditing {} of {} lines (seed {seed}) against {} local runs in {}", picked.len(), entries.len(), local.len(), base.display());
-    let mut bad = 0;
-    for i in picked {
-        let e = &entries[i];
+    let picked = sample(same.len(), n, seed);
+    println!(
+        "auditing {} of {} lines from Macs like this one ({here}) against {} local runs; seed from commit {sha} ({seed_ref})",
+        picked.len(),
+        same.len(),
+        local.len()
+    );
+    if !other.is_empty() {
+        println!("{} lines not comparable here (another chip family or macOS major version), not checked", other.len());
+    }
+    let mut unmatched = 0;
+    for (k, i) in picked.into_iter().enumerate() {
+        let e = same[i];
         let who = match (&e.id, &e.from) {
             (Some(id), Some(f)) => format!("#{id} {f}"),
             (Some(id), None) => format!("#{id}"),
             (None, Some(f)) => f.clone(),
-            (None, None) => format!("line {}", i + 1),
+            (None, None) => format!("sampled line {}", k + 1),
         };
         let what = format!(
             "{who}: {} at {}{} suite {}",
@@ -860,10 +907,10 @@ pub fn audit(root: &Path, from: Option<PathBuf>, n: usize, seed: Option<u64>) ->
         let mine: Vec<Statuses> =
             local.iter().filter(|(_, r, _)| same_build(r, e)).map(|(_, r, p)| statuses(r, p.as_ref().or(at_commit.as_ref()))).collect();
         match compare(&e.tests, &mine) {
-            Verdict::Matches { runs, tests } => println!("{what}: matches ({tests} tests, {runs} local runs)"),
-            Verdict::Differs(t) => {
-                bad += 1;
-                println!("{what}: differs: {}", t.join(", "));
+            Verdict::Reproduced { runs, tests } => println!("{what}: reproduced here ({tests} tests, {runs} local runs)"),
+            Verdict::NotReproduced(t) => {
+                unmatched += 1;
+                println!("{what}: not reproduced here: {}", t.join(", "));
             }
             Verdict::NoLocal => {
                 let cmd = audit_command(e, at_commit.as_ref());
@@ -872,8 +919,11 @@ pub fn audit(root: &Path, from: Option<PathBuf>, n: usize, seed: Option<u64>) ->
             }
         }
     }
-    if bad > 0 {
-        bail!("{bad} line(s) differ from the local runs");
+    println!("This result is for you only: nothing was sent to the hub.");
+    if unmatched > 0 {
+        println!(
+            "{unmatched} line(s) not reproduced here. That most often comes from a setup difference (display, settings, a test that is flaky on that Mac), so ask the member privately and look at it together."
+        );
     }
     Ok(())
 }
@@ -1166,17 +1216,17 @@ mod tests {
     fn compares_pass_and_fail_per_test() {
         let local = st(&[("alpha", &[("sanity", 'p'), ("off", '-'), ("flick", 'f')]), ("beta", &[("sanity", 'e'), ("misses", 'i')])]);
         // Same results; error counts as fail; info and not-run are skipped.
-        assert_eq!(compare(&tl(&[("alpha", "pff"), ("beta", "fp")]), std::slice::from_ref(&local)), Verdict::Matches { runs: 1, tests: 3 });
+        assert_eq!(compare(&tl(&[("alpha", "pff"), ("beta", "fp")]), std::slice::from_ref(&local)), Verdict::Reproduced { runs: 1, tests: 3 });
         // A flipped test is named.
         assert_eq!(
             compare(&tl(&[("alpha", "p-p"), ("beta", "pi")]), std::slice::from_ref(&local)),
-            Verdict::Differs(vec!["alpha:flick (line pass, here fail)".into(), "beta:sanity (line pass, here fail)".into()])
+            Verdict::NotReproduced(vec!["alpha:flick (line pass, here fail)".into(), "beta:sanity (line pass, here fail)".into()])
         );
         // A test flaky locally is not held against the line.
         let other = st(&[("alpha", &[("sanity", 'p'), ("off", '-'), ("flick", 'p')])]);
-        assert_eq!(compare(&tl(&[("alpha", "p-p")]), &[local.clone(), other]), Verdict::Matches { runs: 2, tests: 2 });
-        // A spot with another number of tests differs.
-        assert!(matches!(compare(&tl(&[("alpha", "pf")]), std::slice::from_ref(&local)), Verdict::Differs(d) if d[0].starts_with("alpha (2 tests")));
+        assert_eq!(compare(&tl(&[("alpha", "p-p")]), &[local.clone(), other]), Verdict::Reproduced { runs: 2, tests: 2 });
+        // A spot with another number of tests is not reproduced.
+        assert!(matches!(compare(&tl(&[("alpha", "pf")]), std::slice::from_ref(&local)), Verdict::NotReproduced(d) if d[0].starts_with("alpha (2 tests")));
         // Nothing in common, or no local run.
         assert_eq!(compare(&tl(&[("gamma", "p")]), &[local]), Verdict::NoLocal);
         assert_eq!(compare(&tl(&[("alpha", "pff")]), &[]), Verdict::NoLocal);
@@ -1195,6 +1245,29 @@ mod tests {
         r["dirty"] = json!(false);
         r["commit"] = json!("1123456789abcdef0123456789abcdef01234567");
         assert!(!same_build(&r, &e));
+    }
+
+    #[test]
+    fn audits_only_macs_like_this_one() {
+        assert_eq!(chip_family("Apple M5 Pro (12P+6E CPU, 20 GPU)").as_deref(), Some("M5"));
+        assert_eq!(chip_family("Apple M1").as_deref(), Some("M1"));
+        assert_eq!(chip_family("Intel(R) Core(TM) i9"), None);
+        assert_eq!(macos_major("27.3 (27D60)"), Some(27));
+        assert_eq!(macos_major("15"), Some(15));
+        let e = |l: &str| parse_line(l).unwrap();
+        let m5 = e("rig: Apple M5 Max (12P+4E CPU, 40 GPU) | macOS 27.1 (27B5) | 1/1 pass");
+        assert!(comparable(&m5, Some("M5"), Some(27)));
+        assert!(!comparable(&m5, Some("M4"), Some(27)), "another chip family");
+        assert!(!comparable(&m5, Some("M5"), Some(26)), "another macOS major");
+        assert!(!comparable(&e("rig: Apple M5 | 1/1 pass"), Some("M5"), Some(27)), "no macOS in the line");
+        assert!(!comparable(&m5, None, Some(27)), "this Mac unknown");
+    }
+
+    #[test]
+    fn seed_comes_from_the_commit() {
+        assert_eq!(seed_of("0123456789abcdef0123456789abcdef01234567"), Some(0x0123_4567_89ab_cdef));
+        assert_eq!(seed_of("abc"), None);
+        assert_eq!(seed_of("zzzzzzzzzzzzzzzzzzzz"), None);
     }
 
     #[test]

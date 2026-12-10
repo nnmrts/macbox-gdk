@@ -98,9 +98,10 @@ pub enum Cmd {
         #[arg(long)]
         from: Option<PathBuf>,
     },
-    /// Check randomly chosen shared lines against your own runs at the same
-    /// commit and suite version: pass or fail per test, not fps. Fails when
-    /// any line differs.
+    /// Check a sample of the shared lines from Macs like yours (same chip
+    /// family and macOS major) against your own runs at the same commit and
+    /// suite version: pass or fail per test, not fps. Prints the result for
+    /// you only; sends nothing.
     Audit {
         /// Read the lines from this file (`-`: stdin) instead of
         /// `sommelier log --topic rigs --json`.
@@ -109,9 +110,10 @@ pub enum Cmd {
         /// How many lines to check.
         #[arg(long, default_value_t = 3)]
         sample: usize,
-        /// The sample's seed (default: from the clock; printed either way).
-        #[arg(long)]
-        seed: Option<u64>,
+        /// The commit whose first 16 hex digits seed the sample (public, so
+        /// anyone can draw the same lines).
+        #[arg(long, default_value = "origin/main")]
+        seed_commit: String,
     },
 }
 
@@ -127,7 +129,7 @@ pub fn main(root: &Path, cmd: Cmd) -> Result<()> {
         Cmd::Ui { port } => ui::serve(root, port),
         Cmd::Share { run, dry_run, allow_dirty } => rigs::share(run, dry_run, allow_dirty),
         Cmd::Rigs { from } => rigs::rigs(from),
-        Cmd::Audit { from, sample, seed } => rigs::audit(root, from, sample, seed),
+        Cmd::Audit { from, sample, seed_commit } => rigs::audit(root, from, sample, &seed_commit),
         Cmd::State => {
             println!("{}", game::Game::new(root).state()?);
             Ok(())

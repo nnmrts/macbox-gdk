@@ -53,14 +53,16 @@ The pieces:
 	The hub adds your handle. Nothing else from the run goes out: no paths, notes, errors, launch environment, Mac model or display. Spots that do not fit are dropped from the end of the values list first, then of the fps and tests lists, counted as `+N more`. A run without a commit is refused, and so is a run from a tree with uncommitted changes unless `--allow-dirty` (the line then says `dirty`).
 	- It needs the `sommelier` client on PATH, `SOMMELIER_URL` and `SOMMELIER_TOKEN_FILE` (see [sommelier.md](sommelier.md)). Without them it prints the line, says what is missing and exits non-zero.
 - `cargo xtask suite rigs [--from FILE]`: prints a Markdown table of the shared lines, read from `sommelier log --topic rigs --json` or from a file (`-`: stdin). One row per chip, commit and suite version (the newest line), one column per spot's fps.
-- `cargo xtask suite audit [--from FILE|-] [--sample N] [--seed S]`: spot-checks shared lines. It reads them like `rigs`, picks N at random (default 3; the seed is printed, and the same seed picks the same lines), and compares each with your own runs under `$GAME_OUT/suite` at the same commit and suite version from a clean tree. It compares pass or fail per test, not fps, since the hardware differs. A test that passed and failed in your own runs is not held against the line. Per line it prints:
-	- `matches`;
-	- `differs: <tests>`;
+- `cargo xtask suite audit [--from FILE|-] [--sample N] [--seed-commit REF]`: spot-checks shared lines against your own runs. It reads them like `rigs` and keeps only lines from Macs like yours: the same chip family (M1, M2, ... from the chip name) and the same macOS major version. Pass or fail really do change with the GPU family and the OS, so other lines are counted as "not comparable here" and never checked. From the comparable lines it draws N (default 3) and compares each with your runs under `$GAME_OUT/suite` at the same commit and suite version from a clean tree. It compares pass or fail per test, not fps. A test that passed and failed in your own runs is not held against the line. Per line it prints:
+	- `reproduced here`;
+	- `not reproduced here: <tests>`;
 	- `` no local run at <commit>: run `git switch --detach <commit> && cargo xtask suite run --launch --spots ... --tests ...` ``, the command that makes the run to compare with.
 
-	It exits non-zero when any line differs.
+	The draw is checkable: its seed is the first 16 hex digits of a public commit, `origin/main` by default, and the lines are taken in message id order. Anyone with the same log, the same commit and a Mac of the same chip family and macOS major draws the same lines.
 
-What this gives: the hub authenticates who sent each message, so each line is accountable to its sender, and its exact commit and suite version let anyone repeat the run. Results are accountable and spot-checkable this way, not proven: a sender can still make up a line, but a sampled line that differs from a repeat run shows it.
+	The result is printed for you only and never sent to the hub. A line not reproduced here most often comes from a setup difference: display, settings, or a test that is flaky on that Mac. Ask the member privately and look at it together.
+
+What this gives: the hub authenticates who sent each message, so each line is accountable to its sender, and its exact commit and suite version let anyone repeat the run. Results can be spot-checked this way, not proven.
 
 The page keeps its selection in `$GAME_OUT/suite/selection.json`. Tests added to `spots.toml` later start from their `enabled` flag. `$GAME_OUT` defaults to `~/Library/Caches/macbox-gdk/game`.
 

@@ -58,7 +58,7 @@
 #   GAME_OUT             as in ../lib.sh; results and frames go to
 #                        $GAME_OUT/suite/<time>/ and stay on this Mac
 #   MACBOX_GATE_POLL     seconds between checks while it waits (60)
-#   MACBOX_GATE_FAKE_RUNNING=1  treat the game as running (tests the wait
+#   MACBOX_GATE_ASSUME_RUNNING=1  treat the game as running (tests the wait
 #                        without a game)
 
 ROOT=$(cd "$(dirname "$0")/../../../.." && pwd)
@@ -78,7 +78,7 @@ relay() {
 
 # The same check as game_running in ../lib.sh.
 game_running() {
-	[ "${MACBOX_GATE_FAKE_RUNNING:-0}" = 1 ] && return 0
+	[ "${MACBOX_GATE_ASSUME_RUNNING:-0}" = 1 ] && return 0
 	pgrep -f 'gdk-run[.]exe' >/dev/null
 }
 
