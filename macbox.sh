@@ -49,7 +49,6 @@ GPU, Shaders & Streaming:
   --serial-compute <0|direct|pipeline|1>  Compute barrier mode (default: 0)
   --fast-ir <nan|0|1|2|3>         Metal IR converter fast mode (default: nan)
   --paired-waves | --no-paired-waves      Toggle paired wave64 compute lowering
-  --read-watch | --no-read-watch  Toggle CPU read-watch diagnostics for texback
   --fault-tracking | --no-fault-tracking  Toggle write-fault page tracking
   --dstorage-workers <N>          DirectStorage worker thread count (default: 6)
   --prewarm                       Translate and compile every pipeline the title creates as it
@@ -174,7 +173,6 @@ ENV_TEXBACK=""
 ENV_SERIAL_COMPUTE=""
 ENV_FAST_IR=""
 ENV_PAIRED_WAVES=""
-ENV_READ_WATCH=""
 ENV_FAULT_TRACKING=""
 ENV_DSTORAGE_WORKERS=""
 ENV_CACHE_DIR="${MACBOX_CACHE_DIR:-$HOME/Library/Caches/macbox-gdk/cache}"
@@ -366,10 +364,6 @@ while [ $# -gt 0 ]; do
             ENV_PAIRED_WAVES="1"; shift ;;
         --no-paired-waves)
             ENV_PAIRED_WAVES="0"; shift ;;
-        --read-watch)
-            ENV_READ_WATCH="1"; shift ;;
-        --no-read-watch)
-            ENV_READ_WATCH="0"; shift ;;
         --fault-tracking)
             ENV_FAULT_TRACKING="1"; shift ;;
         --no-fault-tracking)
@@ -508,7 +502,6 @@ export_if_set MACBOX_TEXTURE_BACK "$ENV_TEXBACK"
 export_if_set MACBOX_METAL_SERIAL_COMPUTE "$ENV_SERIAL_COMPUTE"
 export_if_set MACBOX_METAL_FAST_IR "$ENV_FAST_IR"
 export_if_set MACBOX_PAIRED_WAVES "$ENV_PAIRED_WAVES"
-export_if_set MACBOX_READ_WATCH "$ENV_READ_WATCH"
 export_if_set MACBOX_FAULT_TRACKING "$ENV_FAULT_TRACKING"
 export_if_set MACBOX_DSTORAGE_WORKERS "$ENV_DSTORAGE_WORKERS"
 export_if_set MACBOX_CACHE_DIR "$ENV_CACHE_DIR"

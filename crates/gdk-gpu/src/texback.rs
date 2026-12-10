@@ -7,7 +7,7 @@
 //! On the console the CPU and the GPU share memory, so what a compute pass
 //! stores into a texture is in title memory for the CPU to read. Here it
 //! stays in the texture's host copy. The title's water is such a case
-//! (macOS port, found with `MACBOX_READ_WATCH=1`): its simulation writes
+//! (macOS port, found with a since-removed CPU read watch): its simulation writes
 //! a 256x256 height map (R32_FLOAT, `f41`) and displacement map
 //! (R32G32_FLOAT, `f16`), its min/max passes a 64x64 R32G32_FLOAT and a
 //! 128x128 R16G16_UINT (`f36`) texture, and its CPU code samples all four.
