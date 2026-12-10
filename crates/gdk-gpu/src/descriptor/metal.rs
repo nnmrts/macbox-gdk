@@ -36,7 +36,7 @@ use windows_sys::Win32::System::Memory::{
     VirtualAlloc, VirtualFree, VirtualQuery,
 };
 
-use super::{VIEW_TAG, View, view_at};
+use super::{VIEW_TAG, View, shadow_refresh, view_at};
 use crate::metal::pages::{self, Ours, Table};
 use crate::metal::{Handle, SamplerArgs};
 use crate::object::This;
@@ -2650,7 +2650,15 @@ pub(crate) struct TypedView {
     buf_handle: Handle,
     resource_id: u64,
     last_used: AtomicU64,
+    /// A shadow's source, for `MACBOX_METAL_SHADOW_REFRESH`: the title's
+    /// bytes (address and length), where they go (its buffer's CPU address)
+    /// and the fourth word of a widened RGB32 element. `None` for a view
+    /// straight over a wrap.
+    source: Option<ShadowSource>,
 }
+
+/// Title address, bytes, shadow buffer CPU address, fourth word if widened.
+type ShadowSource = (u64, usize, usize, Option<u32>);
 
 impl Drop for TypedView {
     fn drop(&mut self) {
@@ -2757,6 +2765,7 @@ fn shadow_typed_view(
         buf_handle: buf.handle,
         resource_id: v.resource_id,
         last_used: AtomicU64::new(frame),
+        source: Some((address, src_bytes as usize, buf.cpu, widen_w)),
     });
     let existing = {
         let mut guard = SHADOW_TYPED.write().unwrap_or_else(|e| e.into_inner());
@@ -2767,6 +2776,7 @@ fn shadow_typed_view(
         } else {
             entry.insert(key, Arc::clone(&tv));
             SHADOW_TYPED_COUNT.fetch_add(1, Ordering::Relaxed);
+            SHADOW_GENERATION.fetch_add(1, Ordering::Relaxed);
             None
         }
     };
@@ -2779,6 +2789,143 @@ fn shadow_typed_view(
     let id = tv.resource_id;
     meta.typed_view = Some(tv);
     Ok(id)
+}
+
+/// Moves with every shadow made or gone, under [`SHADOW_TYPED`]'s write lock.
+static SHADOW_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// The shadows sorted by address and their runs, made again when the
+/// generation moves.
+struct ShadowPlan {
+    generation: Option<u64>,
+    items: Vec<ShadowSource>,
+    spans: Vec<shadow_refresh::Span>,
+    tmp: Vec<u8>,
+    one: Vec<u8>,
+}
+static SHADOW_PLAN: Mutex<ShadowPlan> =
+    Mutex::new(ShadowPlan { generation: None, items: Vec::new(), spans: Vec::new(), tmp: Vec::new(), one: Vec::new() });
+
+/// mac: `MACBOX_METAL_SHADOW_REFRESH` (off when unset; `spans` in
+/// `tools/macos/run.sh`): every live shadow typed view is copied again from
+/// title memory before each submission. A shadow is otherwise filled once,
+/// when its view is first made, and each later view of the same address,
+/// size and format is given that copy, so a typed view the title rewrites
+/// every frame (a ring of per-frame slots read through an RGB32 or an
+/// unaligned view) kept the bytes of the frame it was first made in: lights
+/// drawn from such data flashed every other frame.
+///
+/// `1` reads each shadow with a `ReadProcessMemory` call of its own (a system
+/// call through Wine and Rosetta), and titles submit several times a frame:
+/// with 10-15k shadows live that took most of the frame on the render
+/// thread. `spans` copies the same, every shadow before every submission,
+/// with one call for each run of shadows lying within
+/// [`shadow_refresh::SPAN_GAP`] bytes of one another (a run whose read fails
+/// is read shadow by shadow), and writes a shadow's buffer only where its
+/// bytes changed; measured in the same scenes, the frame was GPU-bound again.
+/// (Refreshing only the shadows that changed lately was tried and dropped
+/// upstream: nearly every shadow changes within seconds, and those left out
+/// showed stale bytes.)
+///
+/// Ported from WinMac (github.com/sahib453/WinMac, GPL-3.0-or-later),
+/// crates/winmac-gpu/src/descriptor/metal.rs at commit 3dda229.
+/// Copyright (C) 2026 WinMac contributors.
+pub(crate) fn refresh_shadow_typed() {
+    use shadow_refresh::Mode;
+    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        let mode = shadow_refresh::mode(std::env::var("MACBOX_METAL_SHADOW_REFRESH").ok().as_deref());
+        match mode {
+            Mode::All => tracing::info!(
+                "MACBOX_METAL_SHADOW_REFRESH=1: shadow typed views are copied again from title memory before each submission"
+            ),
+            Mode::Spans => tracing::info!(
+                "MACBOX_METAL_SHADOW_REFRESH=spans: shadow typed views are copied again from title memory before each submission, one read for each run of shadows within {} bytes",
+                shadow_refresh::SPAN_GAP
+            ),
+            Mode::Off => {}
+        }
+        mode
+    });
+    if mode == Mode::Off || SHADOW_TYPED_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let guard = SHADOW_TYPED.read().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_ref() else { return };
+    if mode == Mode::All {
+        let mut tmp = Vec::new();
+        for shadows in map.values() {
+            for (address, len, cpu, widen) in shadows.values().filter_map(|tv| tv.source) {
+                let _ = fill_shadow_typed(address, len, cpu, widen, &mut tmp);
+            }
+        }
+        return;
+    }
+    // One refresh at a time uses the plan (refreshes from two queues would
+    // write the same buffers anyway).
+    let mut plan = SHADOW_PLAN.lock().unwrap_or_else(|e| e.into_inner());
+    let plan = &mut *plan;
+    // The generation moves under the write lock with every shadow made or
+    // gone, so read here under the read lock it tells whether the plan's
+    // buffers are all still live.
+    let generation = SHADOW_GENERATION.load(Ordering::Relaxed);
+    if plan.generation != Some(generation) {
+        plan.items.clear();
+        for shadows in map.values() {
+            plan.items.extend(shadows.values().filter_map(|tv| tv.source));
+        }
+        plan.spans = shadow_refresh::plan_spans(&mut plan.items);
+        plan.generation = Some(generation);
+    }
+    let (mut calls, mut bytes, mut changed) = (0u64, 0u64, 0u64);
+    for &(start, len, ref range) in &plan.spans {
+        plan.tmp.resize(len, 0);
+        calls += 1;
+        bytes += len as u64;
+        let whole = crate::host::read_into(start as *const u8, &mut plan.tmp[..len]);
+        for &(address, n, cpu, widen) in &plan.items[range.clone()] {
+            let src = if whole {
+                let at = (address - start) as usize;
+                &plan.tmp[at..at + n]
+            } else {
+                // A page of the run is not readable: each shadow alone, as `1` reads them.
+                calls += 1;
+                plan.one.resize(n, 0);
+                if !crate::host::read_into(address as *const u8, &mut plan.one[..n]) {
+                    continue;
+                }
+                &plan.one[..n]
+            };
+            let dst_len = widen.map_or(n, |_| n / 12 * 16);
+            // SAFETY: `cpu` is a live shadow's Metal shared buffer memory of
+            // at least `dst_len` bytes: the plan was made at this generation,
+            // and the read lock keeps every shadow of it from going meanwhile.
+            let dst = unsafe { std::slice::from_raw_parts_mut(cpu as *mut u8, dst_len) };
+            changed += shadow_refresh::copy_if_changed(src, dst, widen) as u64;
+        }
+    }
+    let note = (plan.items.len(), plan.spans.len(), calls, bytes, changed);
+    drop(guard);
+    shadow_refresh_note(note);
+}
+
+/// `MACBOX_METAL_SHADOW_REFRESH=spans`: a line every 4096 refreshes, of the
+/// last one's shadows and runs and the average reads, bytes and changed
+/// shadows a refresh since the line before.
+fn shadow_refresh_note((shadows, spans, calls, bytes, changed): (usize, usize, u64, u64, u64)) {
+    static SUMS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    let refresh = SUMS[0].fetch_add(1, Ordering::Relaxed) + 1;
+    SUMS[1].fetch_add(calls, Ordering::Relaxed);
+    SUMS[2].fetch_add(bytes, Ordering::Relaxed);
+    SUMS[3].fetch_add(changed, Ordering::Relaxed);
+    if refresh.is_multiple_of(4096) {
+        let per = |i: usize| SUMS[i].swap(0, Ordering::Relaxed) as f64 / 4096.0;
+        let (calls, bytes, changed) = (per(1), per(2), per(3));
+        tracing::info!(
+            "metal shadow refresh: {shadows} shadows in {spans} runs; a refresh over the last 4096: {calls:.0} reads, {:.2} MiB, {changed:.0} shadows changed",
+            bytes / 1048576.0
+        );
+    }
 }
 
 /// Queries the Windows VM state and protection at `address` for rare
@@ -2931,6 +3078,7 @@ fn typed_view(
         buf_handle: 0,
         resource_id: v.resource_id,
         last_used: AtomicU64::new(frame),
+        source: None,
     });
     by_wrap.insert(key, Arc::clone(&tv));
     TYPED_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -2954,12 +3102,16 @@ pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Arc<TypedView>> {
         TYPED_COUNT.fetch_sub(removed.len(), Ordering::Relaxed);
         views.extend(removed.into_values());
     }
+    // The generation moves under the write lock, so a refresh's plan never
+    // holds a shadow that has gone.
     if SHADOW_TYPED_COUNT.load(Ordering::Relaxed) != 0
-        && let Some(removed) = SHADOW_TYPED
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_mut()
-            .and_then(|m| m.remove(&wrap_id))
+        && let Some(removed) = SHADOW_TYPED.write().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| {
+            let removed = m.remove(&wrap_id);
+            if removed.is_some() {
+                SHADOW_GENERATION.fetch_add(1, Ordering::Relaxed);
+            }
+            removed
+        })
     {
         SHADOW_TYPED_COUNT.fetch_sub(removed.len(), Ordering::Relaxed);
         views.extend(removed.into_values());
@@ -3022,6 +3174,8 @@ pub(crate) fn evict_unused_typed(frame: u64) {
             });
             if removed_n > 0 {
                 SHADOW_TYPED_COUNT.fetch_sub(removed_n, Ordering::Relaxed);
+                // Still under the write lock (see `wrap_gone`).
+                SHADOW_GENERATION.fetch_add(1, Ordering::Relaxed);
             }
         }
     }

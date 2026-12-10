@@ -107,6 +107,8 @@ if [ "$MACBOX_GPU" = metal ]; then
     d MACBOX_METAL_RT_COMPRESS 0
     d MACBOX_METAL_AMORTIZE_VIEW_PRUNE 1
     d MACBOX_METAL_CLEAN_VERIFY 1
+    # Shadow typed views re-read before each submission, one read per run of nearby shadows: filled once, per-frame data froze (headlamps flashed every other frame).
+    d MACBOX_METAL_SHADOW_REFRESH spans
     export WINEDLLPATH="$BRIDGE${WINEDLLPATH:+:$WINEDLLPATH}"
 fi
 

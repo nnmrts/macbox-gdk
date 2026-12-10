@@ -666,6 +666,8 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     if let Some(t1) = t1 {
         SYNC_HEAPS_NS.fetch_add(t1.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
+    // And what it wrote under its shadow typed views (`MACBOX_METAL_SHADOW_REFRESH`).
+    crate::descriptor::metal::refresh_shadow_typed();
     upload_viewed();
     let mut s = state();
     for &list in lists {

@@ -109,6 +109,7 @@ All of these must be outside the repository.
 | `MACBOX_METAL_DIRECT_INDIRECT_COMPUTE` | `1` | Dispatch single-record uncounted indirect compute directly. `2`: also split with a fence after writes. `0` off. |
 | `MACBOX_METAL_AMORTIZE_VIEW_PRUNE` | `1` | Sweep a large placed-texture descriptor cache shard again only after it grows. |
 | `MACBOX_METAL_CLEAN_VERIFY` | `1` | Check zero texture pages against zero bytes before hashing, and skip upload planning for unchanged views. `alternate` switches it off and on in 30 s blocks for comparison. |
+| `MACBOX_METAL_SHADOW_REFRESH` | `spans` | Copy the shadow buffers of typed views Metal cannot use directly (RGB32, unaligned) from title memory again before each submission, so per-frame data read through them does not freeze. `spans` batches nearby shadows into one read; `1` copies each; `0` off. |
 | `MACBOX_METAL_PER_CB_RESIDENCY` | `0` | `1`: attach the residency set to each command buffer instead of the queue. |
 | `MACBOX_METAL_FAST_IR` | `nan` | Metal Shader Converter checks. `nan`: sampled NaNs become 0, hardware bounds checks stay. `1`: drop loop-yield and redundant bounds checks. Also `0`, `2`, `3`. |
 | `MACBOX_METAL_BOUNDS_SHADERS` | unset | Compute shaders (16-digit hashes, or `*` for all) that keep the converter's bounds checks at any `MACBOX_METAL_FAST_IR` level, for programs that read past a buffer's end. |

@@ -26,6 +26,10 @@ pub(crate) mod pool;
 pub(crate) mod reports;
 #[cfg(any(windows, test))]
 pub(crate) mod slots;
+// mac: `MACBOX_METAL_SHADOW_REFRESH`'s rules; plain std, so its tests run
+// everywhere.
+#[cfg(any(windows, test))]
+pub(crate) mod shadow_refresh;
 // mac: views named whole in their records (`MACBOX_VIEW_INLINE`).
 mod inline;
 
