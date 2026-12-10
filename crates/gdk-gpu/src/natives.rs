@@ -14,8 +14,12 @@
 //!   calls `PLAYER_PED_ID` each frame, so a detour on its handler runs the
 //!   queued calls there.
 //!
-//! No code of ViceHook is used; the ids below are from its native table
-//! (the GTA VI NativeDB, CC BY 4.0).
+//! No code of ViceHook is used. The ids below are from the title's native
+//! database by the ScriptHook VI contributors
+//! (github.com/modpapi/scripthook-vi, `nativedb/db/1794606036`, commit
+//! 505c54a), licensed CC BY 4.0
+//! (creativecommons.org/licenses/by/4.0/), as ViceHook ships it in
+//! `data/natives-1794606036.json`. See docs/provenance.md.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};

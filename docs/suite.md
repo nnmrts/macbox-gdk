@@ -80,7 +80,7 @@ The suite uses:
 
 `$GAME_OUT/current` names the latest game run's folder (`run_dir`).
 
-Native ids and their parameter types come from ViceHook's natives table (CC BY 4.0), cloned at `../macbox-gdk-work/ext/vicehook`. The file is `data/natives-1794606036.json`. Its keys are native names. Each entry has `id`, `params` and `namespace`.
+Native ids and their parameter types come from the title's native database in [ScriptHook VI](https://github.com/modpapi/scripthook-vi) (CC BY 4.0, see [provenance.md](provenance.md#credits)), as copied into ViceHook's `data/natives-1794606036.json`. Its keys are native names. Each entry has `id`, `params` and `namespace`.
 
 ### Buttons
 
