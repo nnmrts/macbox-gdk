@@ -63,6 +63,9 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    /// Its entry-point name, from its `PSV0` part (for logs), if it has one.
+    #[cfg(windows)]
+    pub(crate) name: Option<Box<str>>,
     #[cfg(windows)]
     full_hash: [u8; 32],
     /// The container's length, as logged once its bytes are gone.
@@ -187,6 +190,11 @@ impl Shader {
         Shader {
             stage,
             hash: digest.to_hex()[..16].to_owned(),
+            #[cfg(windows)]
+            name: gdk_shader::Container::parse(bytes)
+                .ok()
+                .and_then(|c| c.entry_name())
+                .map(Box::from),
             #[cfg(windows)]
             full_hash: *digest.as_bytes(),
             size: bytes.len(),
@@ -338,6 +346,7 @@ impl Shader {
                         tracing::info!(
                             stage = self.stage,
                             hash = %self.hash,
+                            name = self.name.as_deref().unwrap_or("?"),
                             user_data = t.host.user_data.len(),
                             samplers = t.host.samplers.len(),
                             cached,
@@ -620,6 +629,7 @@ impl Shader {
         Arc::new(Shader {
             stage: self.stage,
             hash: self.hash.clone(),
+            name: self.name.clone(),
             full_hash: self.full_hash,
             size: self.size,
             container: Mutex::new(Vec::new()),

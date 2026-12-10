@@ -558,36 +558,51 @@ static id<MTLCommandBuffer> new_command_buffer(id<MTLCommandQueue> q, int unreta
 // programs' first 4 KiB and lengths (the hash `MACBOX_METAL_STATS=3` prints
 // for compute pipelines), by pipeline handle. Filled only under
 // `MACBOX_METAL_ENCODER_ERRORS`; a reused handle takes the new pipeline's id.
+// With each id goes the entry-point names of the pipeline's programs, as the
+// caller passed them (`name` in the pipeline arguments; may be none).
 static u64 program_hash(u64 h, const uint8_t *p, u64 len)
 {
     for (u64 i = 0; p && i < len && i < 4096; i++) { h ^= p[i]; h *= 1099511628211ull; }
     return h ^ len * 1099511628211ull;
 }
 #define PIPE_IDS 16384
-static struct { u64 handle; uint32_t id; } pipe_ids[PIPE_IDS];
+static struct { u64 handle; uint32_t id; char *name; } pipe_ids[PIPE_IDS];
 static os_unfair_lock pipe_ids_lock = OS_UNFAIR_LOCK_INIT;
-static void note_pipe_id(u64 handle, u64 hash)
+static void note_pipe_id(u64 handle, u64 hash, u64 name)
 {
     if (!handle || !encoder_errors()) return;
+    const char *given = (const char *)(uintptr_t)name;
+    char *copy = given && given[0] ? strndup(given, 160) : NULL;
     os_unfair_lock_lock(&pipe_ids_lock);
     u64 at = (handle >> 4) % PIPE_IDS;
     for (u64 n = 0; n < PIPE_IDS; n++, at = (at + 1) % PIPE_IDS) {
         if (pipe_ids[at].handle == handle || !pipe_ids[at].handle) {
             pipe_ids[at].handle = handle;
             pipe_ids[at].id = (uint32_t)hash;
+            char *old = pipe_ids[at].name;
+            pipe_ids[at].name = copy;
+            copy = old;
             break;
         }
     }
     os_unfair_lock_unlock(&pipe_ids_lock);
+    free(copy);
 }
-static uint32_t pipe_id(u64 handle)
+// The id of pipeline `handle` (0: none known), and its names in `name`
+// (`cap` bytes; empty: none).
+static uint32_t pipe_id(u64 handle, char *name, size_t cap)
 {
     uint32_t id = 0;
+    if (cap) name[0] = 0;
     if (!handle) return 0;
     os_unfair_lock_lock(&pipe_ids_lock);
     u64 at = (handle >> 4) % PIPE_IDS;
     for (u64 n = 0; n < PIPE_IDS && pipe_ids[at].handle; n++, at = (at + 1) % PIPE_IDS) {
-        if (pipe_ids[at].handle == handle) { id = pipe_ids[at].id; break; }
+        if (pipe_ids[at].handle == handle) {
+            id = pipe_ids[at].id;
+            if (cap && pipe_ids[at].name) snprintf(name, cap, "%s", pipe_ids[at].name);
+            break;
+        }
     }
     os_unfair_lock_unlock(&pipe_ids_lock);
     return id;
@@ -3546,7 +3561,7 @@ static void on_big_stack(void (^body)(void))
 
 // 6: a compute pipeline from a DXIL container that carries its root
 // signature; `threads` is its thread-group size.
-struct pipeline_args { u64 kind, dxil, len, ok, handle, threads_x, threads_y, threads_z, convert_us, build_us; char err[256]; };
+struct pipeline_args { u64 kind, dxil, len, ok, handle, threads_x, threads_y, threads_z, convert_us, build_us; char err[256]; u64 name; };
 static int use_binary_archive(void)
 {
     static int on = -1;
@@ -3686,7 +3701,7 @@ static NTSTATUS make_pipeline(void *p)
         }
         a->handle = hand_out(pipeline);
         if (encoder_errors())
-            note_pipe_id(a->handle, program_hash(14695981039346656037ull, (const uint8_t *)(uintptr_t)a->dxil, a->len));
+            note_pipe_id(a->handle, program_hash(14695981039346656037ull, (const uint8_t *)(uintptr_t)a->dxil, a->len), a->name);
         if (stats_enabled() >= 2) {
             gprof_note_cpipe(a->handle, (const uint8_t *)(uintptr_t)a->dxil, a->len,
                              a->threads_x, a->threads_y, a->threads_z);
@@ -3719,6 +3734,7 @@ struct graphics_args {
     struct vertex_input input[16];
     u64 ok, handle, threads[3], convert_us, build_us;
     char err[256];
+    u64 name;
 };
 // A guest can reuse an RGB10A2 pipeline with an RG11B10 or RGBA8 RTV.
 // Metal encodes fragment outputs according to the pipeline's attachment format.
@@ -3978,7 +3994,7 @@ static NTSTATUS make_graphics(void *p)
             if (encoder_errors()) {
                 u64 h = program_hash(14695981039346656037ull, (const uint8_t *)(uintptr_t)a->first, a->first_len);
                 h = program_hash(h, (const uint8_t *)(uintptr_t)a->geometry, a->geometry_len);
-                note_pipe_id(a->handle, program_hash(h, (const uint8_t *)(uintptr_t)a->fragment, a->fragment_len));
+                note_pipe_id(a->handle, program_hash(h, (const uint8_t *)(uintptr_t)a->fragment, a->fragment_len), a->name);
             }
             a->ok = 1;
         }
@@ -4835,8 +4851,8 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial, u64 frame)
 // serial (and part, when MetalFX split it), the kind (c compute, r render, b
 // blit) and index in the command buffer, the stream words it was open over
 // (from the command that opened it to the one that closed it), its
-// draws or dispatches, its pipeline switches and the id and handle of its
-// first pipeline (see `note_pipe_id`), and for a render pass the target size,
+// draws or dispatches, its pipeline switches and the id, handle and entry-point
+// names of its first pipeline (see `note_pipe_id`), and for a render pass the target size,
 // the MTLPixelFormat of each attachment and the passes merged into it.
 struct enc_note { u64 frame, serial, part, index, word0, ops0, pipe0, pipe_last, npipe, merges0; };
 static u64 label_format(u64 texture)
@@ -4845,7 +4861,7 @@ static u64 label_format(u64 texture)
 }
 static NSString *encoder_label(char kind, const struct enc_note *n, int closed, u64 word1, u64 ops1, u64 merges1, const u64 *pass)
 {
-    char buf[320];
+    char buf[512];
     size_t at = 0;
 #define LABEL_ADD(...) do { if (at < sizeof(buf)) { int _n = snprintf(buf + at, sizeof(buf) - at, __VA_ARGS__); if (_n > 0) at += (size_t)_n; } } while (0)
     LABEL_ADD("f%llu cb%llu", n->frame, n->serial);
@@ -4854,7 +4870,12 @@ static NSString *encoder_label(char kind, const struct enc_note *n, int closed, 
     if (closed) {
         LABEL_ADD("-%llu", word1);
         if (kind != 'b') LABEL_ADD(" %s %llu", kind == 'c' ? "dispatches" : "draws", ops1 - n->ops0);
-        if (n->pipe0) LABEL_ADD(" pipes %llu first %08x/%llx", n->npipe, pipe_id(n->pipe0), n->pipe0);
+        if (n->pipe0) {
+            char name[168];
+            uint32_t id = pipe_id(n->pipe0, name, sizeof(name));
+            LABEL_ADD(" pipes %llu first %08x/%llx", n->npipe, id, n->pipe0);
+            if (name[0]) LABEL_ADD(" %s", name);
+        }
     }
     if (pass) {
         LABEL_ADD(" %llux%llu", pass[48], pass[49]);

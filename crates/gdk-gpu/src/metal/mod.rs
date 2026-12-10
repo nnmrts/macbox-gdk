@@ -218,19 +218,42 @@ pub(crate) fn unix_watch_protect(from: usize, to: usize, ro: bool) -> Option<boo
     Some(a.ok != 0)
 }
 
-/// A compute pipeline: its handle and thread-group size.
+/// A compute pipeline: its handle, thread-group size and [`pipeline_id`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ComputePipeline {
     pub(crate) handle: Handle,
     pub(crate) threads: [u64; 3],
+    pub(crate) id: u32,
 }
 
-/// A render pipeline: its handle and, for a mesh pipeline, its programs'
-/// thread-group size.
+/// A render pipeline: its handle, for a mesh pipeline its programs'
+/// thread-group size, and its [`pipeline_id`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RenderPipeline {
     pub(crate) handle: Handle,
     pub(crate) threads: [u64; 3],
+    pub(crate) id: u32,
+}
+
+/// The id the library gives a pipeline in encoder labels and with
+/// `MACBOX_METAL_STATS=3` (`program_hash` in the bridge): the low 32 bits of
+/// an FNV-1a hash over the first 4 KiB of each program handed to it, in turn,
+/// each mixed with its length (an absent program is empty).
+pub(crate) fn pipeline_id(programs: &[&[u8]]) -> u32 {
+    const PRIME: u64 = 1099511628211;
+    let mut h: u64 = 14695981039346656037;
+    for p in programs {
+        for &b in p.iter().take(4096) {
+            h = (h ^ u64::from(b)).wrapping_mul(PRIME);
+        }
+        h ^= (p.len() as u64).wrapping_mul(PRIME);
+    }
+    h as u32
+}
+
+/// `name` as the bridge takes it: a NUL-terminated string (empty if it holds a NUL).
+fn bridge_name(name: &str) -> std::ffi::CString {
+    std::ffi::CString::new(name).unwrap_or_default()
 }
 
 /// The programs before a render pipeline's fragment program.
@@ -379,7 +402,9 @@ impl Metal {
 
     /// A compute pipeline from a DXIL container that carries its root
     /// signature; `bounds` keeps the converter's bounds checks at any `MACBOX_METAL_FAST_IR` level.
-    pub(crate) fn compute_pipeline(&self, dxil: &[u8], bounds: bool) -> Result<ComputePipeline, String> {
+    /// `name` (its entry point, for encoder labels) may be empty.
+    pub(crate) fn compute_pipeline(&self, dxil: &[u8], bounds: bool, name: &str) -> Result<ComputePipeline, String> {
+        let name = bridge_name(name);
         let mut a = PipelineArgs {
             kind: u64::from(bounds) << 32,
             dxil: dxil.as_ptr() as u64,
@@ -390,26 +415,30 @@ impl Metal {
             convert_us: 0,
             build_us: 0,
             err: [0; 256],
+            name: name.as_ptr() as u64,
         };
-        // SAFETY: the entry's struct; `dxil` outlives the call.
+        // SAFETY: the entry's struct; `dxil` and `name` outlive the call.
         unsafe { self.bridge.call(Call::Pipeline, &mut a) };
         if a.ok == 0 {
             return Err(bridge::text(&a.err));
         }
         tracing::debug!(convert_us = a.convert_us, build_us = a.build_us, "metal: compute pipeline");
-        Ok(ComputePipeline { handle: a.handle, threads: a.threads })
+        Ok(ComputePipeline { handle: a.handle, threads: a.threads, id: pipeline_id(&[dxil]) })
     }
 
     /// A render pipeline from a vertex (or, with `mesh`, a mesh) program and
     /// an optional fragment program, each a DXIL container that carries its
-    /// own root signature.
+    /// own root signature. `name` (its entry points, for encoder labels) may
+    /// be empty.
     pub(crate) fn render_pipeline(
         &self,
         first: Program<'_>,
         fragment: Option<&[u8]>,
         targets: &RenderTargets,
         inputs: &[VertexInput],
+        name: &str,
     ) -> Result<RenderPipeline, String> {
+        let name = bridge_name(name);
         let mut input = [VertexInput::default(); 16];
         for (to, from) in input.iter_mut().zip(inputs) {
             *to = *from;
@@ -443,14 +472,16 @@ impl Metal {
             convert_us: 0,
             build_us: 0,
             err: [0; 256],
+            name: name.as_ptr() as u64,
         };
-        // SAFETY: the entry's struct; the containers outlive the call.
+        // SAFETY: the entry's struct; the containers and `name` outlive the call.
         unsafe { self.bridge.call(Call::Graphics, &mut a) };
         if a.ok == 0 {
             return Err(bridge::text(&a.err));
         }
         tracing::debug!(convert_us = a.convert_us, build_us = a.build_us, mesh, "metal: render pipeline");
-        Ok(RenderPipeline { handle: a.handle, threads: a.threads })
+        let id = pipeline_id(&[first, geometry.unwrap_or_default(), fragment.unwrap_or_default()]);
+        Ok(RenderPipeline { handle: a.handle, threads: a.threads, id })
     }
 
     /// A depth-stencil state.

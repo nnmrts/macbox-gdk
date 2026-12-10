@@ -840,6 +840,7 @@ mod tests {
             Arc::new(Shader {
                 stage,
                 hash: "0123456789abcdef".into(),
+                name: None,
                 full_hash: [0; 32],
                 size: 0,
                 container: Mutex::new(Vec::new()),
@@ -866,6 +867,8 @@ mod tests {
         let shader = Arc::new(Shader {
             stage: "compute",
             hash: "0123456789abcdef".into(),
+            #[cfg(windows)]
+            name: None,
             #[cfg(windows)]
             full_hash: [0; 32],
             size: 0,
@@ -933,6 +936,8 @@ mod tests {
         let shader = Arc::new(Shader {
             stage: "compute",
             hash: "fedcba9876543210".into(),
+            #[cfg(windows)]
+            name: None,
             #[cfg(windows)]
             full_hash: [0; 32],
             size: 0,

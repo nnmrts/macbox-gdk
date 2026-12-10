@@ -242,14 +242,17 @@ impl MetalPipeline {
             let src = self.rect_gs_src.lock().unwrap_or_else(|e| e.into_inner()).take()?;
             let m = crate::metal::metal()?;
             let gs = gdk_shader::emit::rectangle_gs(&src.vs_dxil).ok()?;
+            let names = stage_names(&self.stages);
             let p = m
                 .render_pipeline(
                     Program::Geometry { vertex: &src.vs_container, geometry: &gs },
                     src.ps_container.as_deref(),
                     &src.targets,
                     &[],
+                    &names,
                 )
                 .ok()?;
+            note_pipeline(p.id, &names, &self.stages);
             MADE[3].fetch_add(1, Ordering::Relaxed);
             Some((p.handle, p.threads))
         })
@@ -535,7 +538,12 @@ impl MetalPipeline {
             static BOUNDS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
             let list = BOUNDS.get_or_init(|| std::env::var("MACBOX_METAL_BOUNDS_SHADERS").unwrap_or_default());
             let checked = list.split(|c: char| c == ',' || c.is_whitespace()).any(|h| h == "*" || h.eq_ignore_ascii_case(&stages[0].0.hash));
-            return match m.compute_pipeline(&c, checked) {
+            let names = stage_names(&stages);
+            let made = m.compute_pipeline(&c, checked, &names);
+            if let Ok(p) = &made {
+                note_pipeline(p.id, &names, &stages);
+            }
+            return match made {
                 Ok(p) => Some(count_made(0, MetalPipeline {
                     compute: true,
                     mesh: false,
@@ -627,8 +635,12 @@ impl MetalPipeline {
             None if is_mesh => Program::Mesh(&containers[0]),
             None => Program::Vertex(&containers[0]),
         };
-        let pipeline = match m.render_pipeline(first, fragment, &targets, &inputs) {
-            Ok(p) => p,
+        let names = stage_names(&stages);
+        let pipeline = match m.render_pipeline(first, fragment, &targets, &inputs, &names) {
+            Ok(p) => {
+                note_pipeline(p.id, &names, &stages);
+                p
+            }
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "metal: render pipeline refused");
                 return refuse(2, "render pipeline", shaders);
@@ -668,6 +680,25 @@ impl MetalPipeline {
             rect_gs: std::sync::OnceLock::new(),
         }))
     }
+}
+
+/// The entry-point names of `stages` (their `PSV0` parts' names), `+`
+/// between stages and `?` for one without.
+fn stage_names(stages: &[(Arc<Shader>, Visibility)]) -> String {
+    let names: Vec<&str> = stages.iter().map(|(s, _)| s.name.as_deref().unwrap_or("?")).collect();
+    names.join("+")
+}
+
+/// Logs `pipeline <id> = <names> (container <hashes>)` for the first Metal
+/// pipeline with id `id` ([`crate::metal::pipeline_id`], as encoder labels
+/// and failure reports print it), so that an id from those can be looked up.
+fn note_pipeline(id: u32, names: &str, stages: &[(Arc<Shader>, Visibility)]) {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<u32>>> = std::sync::Mutex::new(None);
+    if !SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(id) {
+        return;
+    }
+    let hashes: Vec<&str> = stages.iter().map(|(s, _)| s.hash.as_str()).collect();
+    tracing::info!("pipeline {id:08x} = {names} (container {})", hashes.join("+"));
 }
 
 /// Counts a pipeline made of kind `kind` (compute, vertex, mesh, geometry).

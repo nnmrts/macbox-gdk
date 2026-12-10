@@ -328,6 +328,9 @@ pub(crate) struct PipelineArgs {
     pub(crate) convert_us: u64,
     pub(crate) build_us: u64,
     pub(crate) err: [u8; 256],
+    /// Its entry point's name, NUL-terminated, for encoder labels (0 or
+    /// empty: none).
+    pub(crate) name: u64,
 }
 
 /// A render pipeline: `kind` 1, vertex and fragment programs; 2, mesh and
@@ -378,6 +381,9 @@ pub(crate) struct GraphicsArgs {
     pub(crate) convert_us: u64,
     pub(crate) build_us: u64,
     pub(crate) err: [u8; 256],
+    /// Its programs' entry-point names, NUL-terminated, for encoder labels
+    /// (0 or empty: none).
+    pub(crate) name: u64,
 }
 
 /// One render target's blend state as the library reads it: enabled,

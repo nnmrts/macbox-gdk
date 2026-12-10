@@ -94,6 +94,47 @@ impl<'a> Container<'a> {
     pub fn part(&self, fourcc: FourCC) -> Option<&Part<'a>> {
         self.parts.iter().find(|p| p.fourcc == fourcc)
     }
+
+    /// The shader's entry-point name, as its `PSV0` part records it
+    /// ([`psv0_entry_name`]).
+    pub fn entry_name(&self) -> Option<&'a str> {
+        psv0_entry_name(self.part(FourCC::PSV0)?.data)
+    }
+}
+
+/// The entry-point name in a `PSV0` (pipeline state validation) part, if it
+/// has one: from version 3 of its runtime info on, that points into the
+/// part's string table. `None` for an older, truncated or odd part, and for a
+/// name that is not printable ASCII.
+///
+/// ```text
+/// u32 runtime info size, runtime info[size]  (entry name offset at 48, from size 52)
+/// u32 resource count, then if any: u32 stride, resources[count * stride]
+/// u32 string table size, string table[size]  (from runtime info size 36)
+/// ```
+pub fn psv0_entry_name(part: &[u8]) -> Option<&str> {
+    const NAME_AT: usize = 48;
+    let info = u32_at(part, 0).ok()? as usize;
+    if info < NAME_AT + 4 {
+        return None;
+    }
+    let name_offset = u32_at(part, 4 + NAME_AT).ok()? as usize;
+    let mut at = 4usize.checked_add(info)?;
+    let resources = u32_at(part, at).ok()? as usize;
+    at += 4;
+    if resources > 0 {
+        let stride = u32_at(part, at).ok()? as usize;
+        at = at.checked_add(4)?.checked_add(resources.checked_mul(stride)?)?;
+    }
+    let size = u32_at(part, at).ok()? as usize;
+    let start = at.checked_add(4)?;
+    let table = part.get(start..start.checked_add(size)?)?;
+    let rest = table.get(name_offset..)?;
+    let name = &rest[..rest.iter().position(|&b| b == 0)?];
+    if name.is_empty() || name.len() > 256 || !name.iter().all(u8::is_ascii_graphic) {
+        return None;
+    }
+    std::str::from_utf8(name).ok()
 }
 
 pub(crate) fn u16_at(data: &[u8], at: usize) -> Result<u16, ShaderError> {
@@ -151,6 +192,59 @@ mod tests {
         assert_eq!(c.part(FourCC::SFI0).unwrap().data, &[1, 2, 3, 4]);
         assert_eq!(c.part(FourCC::HASH).unwrap().data.len(), 20);
         assert!(c.part(FourCC::DXIL).is_none());
+    }
+
+    /// A `PSV0` part with runtime info of `info` bytes (the entry name offset
+    /// `name_at` where it fits), `resources` resources of 24 bytes each, and
+    /// the string table `strings`.
+    fn psv0(info: usize, name_at: u32, resources: u32, strings: &[u8]) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&(info as u32).to_le_bytes());
+        let mut runtime = vec![0xAB; info];
+        if info >= 52 {
+            runtime[48..52].copy_from_slice(&name_at.to_le_bytes());
+        }
+        p.extend_from_slice(&runtime);
+        p.extend_from_slice(&resources.to_le_bytes());
+        if resources > 0 {
+            p.extend_from_slice(&24u32.to_le_bytes());
+            p.resize(p.len() + 24 * resources as usize, 0x11);
+        }
+        p.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+        p.extend_from_slice(strings);
+        p.extend_from_slice(&0u32.to_le_bytes()); // semantic index count
+        p
+    }
+
+    const STRINGS: &[u8] = b"\0SV_Target\0main_entry_1\0\0\0";
+
+    #[test]
+    fn reads_the_entry_name_from_psv0() {
+        for resources in [0, 3] {
+            let part = psv0(52, 11, resources, STRINGS);
+            let bytes = build(&[(FourCC::SFI0, &[0; 8]), (FourCC::PSV0, &part)]);
+            let c = Container::parse(&bytes).unwrap();
+            assert_eq!(c.entry_name(), Some("main_entry_1"), "{resources} resources");
+        }
+        // A later runtime info, larger than version 3's.
+        assert_eq!(psv0_entry_name(&psv0(64, 11, 1, STRINGS)), Some("main_entry_1"));
+    }
+
+    #[test]
+    fn odd_psv0_has_no_entry_name() {
+        let bytes = build(&[(FourCC::SFI0, &[0; 8])]);
+        assert_eq!(Container::parse(&bytes).unwrap().entry_name(), None, "no PSV0");
+        assert_eq!(psv0_entry_name(&[]), None);
+        assert_eq!(psv0_entry_name(&psv0(48, 11, 0, STRINGS)), None, "runtime info before version 3");
+        assert_eq!(psv0_entry_name(&psv0(52, 400, 0, STRINGS)), None, "offset past the table");
+        assert_eq!(psv0_entry_name(&psv0(52, 0, 0, STRINGS)), None, "empty name");
+        let whole = psv0(52, 11, 0, STRINGS);
+        assert_eq!(psv0_entry_name(&whole[..whole.len() - 12]), None, "table cut short");
+        assert_eq!(psv0_entry_name(&psv0(52, 11, 0, b"\0SV_Target\0main")), None, "name without its end");
+        assert_eq!(psv0_entry_name(&psv0(52, 1, 0, b"\0odd name\0")), None, "not printable");
+        let mut many = whole.clone();
+        many[56..60].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(psv0_entry_name(&many), None, "implausible resource count");
     }
 
     #[test]

@@ -136,7 +136,7 @@ fn pipeline_archive_shards_are_written_then_hit_and_their_failures_reported() {
         return;
     }
     let Some(m) = bridge(NAME) else { return };
-    match m.compute_pipeline(BINDING, false) {
+    match m.compute_pipeline(BINDING, false, "") {
         Ok(p) => m.release(p.handle),
         Err(e) if e.contains("MACBOX_MSC_LIB") => {
             println!("SKIPPED {NAME}: {e}");
@@ -317,7 +317,7 @@ const BARE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-binding-bare
 /// with every binding filled, and checks every output.
 #[cfg(macbox_dxc_metal)]
 fn run_binding(m: &Metal, container: &[u8], name: &str) {
-    let pipeline = match m.compute_pipeline(container, false) {
+    let pipeline = match m.compute_pipeline(container, false, "") {
         Ok(p) => p,
         Err(e) if e.contains("MACBOX_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");
@@ -412,7 +412,7 @@ fn draw_triangle(name: &str, mesh: bool, record: Option<[u32; 3]>, declared_form
     targets.colors[0] = declared_format;
     targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
     let program = if mesh { crate::metal::Program::Mesh(&first) } else { crate::metal::Program::Vertex(&first) };
-    let pipeline = match m.render_pipeline(program, Some(&pixel), &targets, &[]) {
+    let pipeline = match m.render_pipeline(program, Some(&pixel), &targets, &[], "") {
         Ok(p) => p,
         Err(e) if e.contains("MACBOX_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");
@@ -531,7 +531,7 @@ fn mesh_records_with_no_y_or_z_groups_are_charged_their_x_groups() {
     targets.colors[0] = RGBA32_FLOAT;
     // One, one, add: each group adds the colour.
     targets.blend[0] = blend_word(true, [1, 1, 0], [1, 1, 0], 15);
-    let pipeline = match m.render_pipeline(crate::metal::Program::Mesh(&first), Some(&pixel), &targets, &[]) {
+    let pipeline = match m.render_pipeline(crate::metal::Program::Mesh(&first), Some(&pixel), &targets, &[], "") {
         Ok(p) => p,
         Err(e) if e.contains("MACBOX_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");
@@ -598,7 +598,7 @@ fn a_dual_source_blend_reads_the_pixel_programs_second_target() {
     let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
     targets.colors[0] = RGBA8_UNORM;
     targets.blend[0] = blend_word(true, [15, 0, 0], [17, 0, 0], 15);
-    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
+    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[], "") {
         Ok(p) => p,
         Err(e) if e.contains("MACBOX_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");
@@ -660,7 +660,7 @@ fn an_input_layout_reads_vertex_buffers_through_metals_vertex_fetch() {
     targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
     let mut position = VertexInput { format: 29, ..Default::default() };
     position.name[..9].copy_from_slice(b"position0");
-    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[position]) {
+    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[position], "") {
         Ok(p) => p,
         Err(e) if e.contains("MACBOX_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");
@@ -741,7 +741,7 @@ fn rectangle_lists_draw_through_the_geometry_emulation() {
     targets.colors[0] = RGBA8_UNORM;
     targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
     let program = crate::metal::Program::Geometry { vertex: &vertex, geometry: &geometry };
-    let pipeline = match m.render_pipeline(program, Some(&pixel), &targets, &[]) {
+    let pipeline = match m.render_pipeline(program, Some(&pixel), &targets, &[], "") {
         Ok(p) => p,
         Err(e) if e.contains("MACBOX_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");
@@ -832,7 +832,7 @@ fn title_memory_is_read_and_written_through_the_page_table() {
         flags: RootLayout::flags_for(true),
     };
     let container = with_root_signature(PAGES, &layout.serialize()).expect("container");
-    let pipeline = match m.compute_pipeline(&container, false) {
+    let pipeline = match m.compute_pipeline(&container, false, "") {
         Ok(p) => p,
         Err(e) if e.contains("MACBOX_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");
@@ -915,7 +915,7 @@ fn indirect_dispatches_run_their_clamped_records_up_to_the_count() {
         flags: RootLayout::flags_for(false),
     };
     let container = with_root_signature(COUNT, &layout.serialize()).expect("container");
-    let pipeline = match m.compute_pipeline(&container, false) {
+    let pipeline = match m.compute_pipeline(&container, false, "") {
         Ok(p) => p,
         Err(e) if e.contains("MACBOX_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");
@@ -1013,7 +1013,7 @@ fn indirect_draws_run_their_records_up_to_the_count() {
     targets.colors[0] = RGBA8_UNORM;
     // One, one, add: each draw adds the colour.
     targets.blend[0] = blend_word(true, [1, 1, 0], [1, 1, 0], 15);
-    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
+    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[], "") {
         Ok(p) => p,
         Err(e) if e.contains("MACBOX_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");
@@ -1711,7 +1711,7 @@ fn f16_host_packed_fma_matches_software_within_ulp_bound() {
         let sh = emit::emit_with(&container_in, &fp16_native, &f_ir, &f_st, &f_io, &f_res, opts).expect("emit fp16");
         let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
         let cont = with_root_signature(&sh.dxil, &built.root.serialize()).expect("sig");
-        let pipe = match m.compute_pipeline(&cont, false) {
+        let pipe = match m.compute_pipeline(&cont, false, "") {
             Ok(p) => p,
             Err(e) if e.contains("MACBOX_MSC_LIB") => {
                 println!("SKIPPED {name}: {e}");
@@ -1791,7 +1791,7 @@ fn msaa_resolve_resolves_4x_color_target_direct_and_non_rt_fallback() {
     let mut targets = RenderTargets { samples: 4, topology: 3, ..Default::default() };
     targets.colors[0] = RGBA8_UNORM;
     targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
-    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
+    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[], "") {
         Ok(p) => p,
         Err(e) if e.contains("MACBOX_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");
