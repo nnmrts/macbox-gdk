@@ -411,6 +411,12 @@ impl Game {
 
     /// Teleport, clock, weather, heading, wait for the fade-in, the fixed
     /// camera, settle, photo mode. Each step checked.
+    /// Only the fixed camera, moved to `cam`; no teleport, no photo mode.
+    pub fn cam(&self, cam: &[f64; 7]) -> Result<()> {
+        let cam: Vec<String> = cam.iter().map(|v| v.to_string()).collect();
+        self.sh(&format!("set_cam {}", cam.join(" "))).map(|_| ())
+    }
+
     pub fn goto(&self, spot: &Spot, log: &mut dyn FnMut(String)) -> Result<()> {
         self.place(spot, log)?;
         log("  photo mode".into());

@@ -278,3 +278,73 @@ near_region = [0.0, 0.08, 1.0, 1.0]
 # 198.3-202.0. A fresh launch measured 10.1 (169.2 far, 159.1 close), a
 # long session 99; 25 lets the fresh-launch value pass (user, 2026-12-09).
 max = 25
+
+[[spot]]
+id = "lamp"
+name = "Streetlamp at night behind a parked truck: light that sticks on or off"
+# Found with the user 2026-12-10: the lamp's light on the ground and on the
+# cars behind the truck goes out once the truck covers enough of it, and
+# only comes back once the camera is well above it again. So at the same
+# camera it is on when the camera came from above and off when it came from
+# below (checked for 13 s each way).
+tp = [-2520.038, -6214.436, 3.491]
+heading = 2.1
+time = [0, 0]
+weather = "sunny"
+# 64% of the way from the in-car camera to the on-foot camera.
+cam = [-2516.600, -6211.928, 5.449, -0.282, 0.0, 2.118, 50.0]
+settle = 5
+
+[[spot.test]]
+id = "sanity"
+kind = "sanity"
+enabled = true
+min_fps = 10
+max_moving = 0.5
+
+[[spot.test]]
+id = "approach"
+kind = "approach"
+enabled = true
+name = "Lamp light behind the truck: the same camera reached from above and from below"
+# The in-car camera (light on there) and the on-foot camera (light off).
+from_cams = [
+	[-2513.640, -6210.404, 6.705, -0.212, 0.0, 2.054, 50.0],
+	[-2518.265, -6212.786, 4.743, -0.321, 0.0, 2.154, 50.0],
+]
+# Where the lamp lights the ground, the white car and the boat.
+region = [0.23, 0.21, 0.66, 0.39]
+wait = 3
+max = 5
+
+[[spot]]
+id = "headlights"
+name = "Parked car's headlights at night: whole frames where they go dark"
+# Found with the user 2026-12-10, next to the lamp spot: the headlights of
+# the car by the road (lights left on) drop from about 176 to about 63 for
+# one frame at a time, 69 of 300 frames, always on alternate frames, and the
+# whole picture dims with them. The camera is the user's gameplay camera,
+# low, looking up at the car's front.
+tp = [-2533.311, -6220.979, 3.164]
+heading = 2.2
+time = [4, 0]
+weather = "sunny"
+cam = [-2529.279, -6217.942, 2.709, 0.383, 0.0, 2.219, 50.0]
+settle = 5
+
+[[spot.test]]
+id = "sanity"
+kind = "sanity"
+enabled = true
+min_fps = 10
+max_moving = 0.5
+
+[[spot.test]]
+id = "headlight-flicker"
+kind = "flicker"
+enabled = true
+name = "Left headlights: frame-to-frame change / brightness"
+region = [0.50, 0.62, 0.60, 0.76]
+frames = 120
+# Steady lights measure about 0.01 elsewhere; first guess, set from runs.
+max = 0.05

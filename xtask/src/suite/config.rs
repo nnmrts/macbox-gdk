@@ -96,6 +96,10 @@ pub struct Test {
     pub near_cam: Option<[f64; 7]>,
     #[serde(default)]
     pub near_region: Option<[f64; 4]>,
+    /// `approach`: the cameras the test comes from before it settles on its
+    /// own camera, one measurement per entry.
+    #[serde(default)]
+    pub from_cams: Option<Vec<[f64; 7]>>,
     #[serde(default)]
     pub min: Option<f64>,
     #[serde(default)]

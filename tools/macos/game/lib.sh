@@ -186,3 +186,101 @@ sys.exit(0 if all(abs(a - b) < 0.02 for a, b in zip(want, got)) else 1)' "$@" "$
 	done
 	echo "camera at $got"
 }
+
+# calls N 'LINES': sends trainer commands (printf format) and waits up to 6 s
+# for N reply lines; fails on an error reply or fewer replies.
+calls() {
+	f=$(run_dir)/frames
+	: > "$f/cmd.out"
+	printf "$2" > "$f/cmd"
+	k=0
+	while [ $k -lt 60 ] && [ "$(grep -c '^ret\|^error' "$f/cmd.out")" -lt "$1" ]; do
+		sleep 0.1
+		k=$((k + 1))
+	done
+	grep -q '^error' "$f/cmd.out" && die "trainer: $(grep '^error' "$f/cmd.out")"
+	[ "$(grep -c '^ret' "$f/cmd.out")" -ge "$1" ] || die "trainer: $(grep -c '^ret' "$f/cmd.out") of $1 replies after 6 s"
+}
+
+# The cells of the Nth reply, from 1.
+reply() { awk -v n="$1" '/^ret/ && ++k == n { print $2, $3, $4, $5 }' "$(run_dir)/frames/cmd.out"; }
+
+# An entity is two cells; the car helpers write one as a single word, A:B.
+cells_of() { echo "${1%:*} ${1#*:}"; }
+
+# The player's ped (PLAYER_PED_ID), as two cells.
+player_ped() {
+	calls 1 'ncall 0x6471F11FF69D8A77\n'
+	reply 1 | awk '{ print $1, $2 }'
+}
+
+# The player's last vehicle (GET_PLAYERS_LAST_VEHICLE): prints its handle,
+# A:B; fails unless DOES_ENTITY_EXIST says it is there.
+last_car() {
+	calls 1 'ncall 0xF4F4E615D069188D\n'
+	h=$(reply 1 | awk '{ print $1 ":" $2 }')
+	[ "$h" != 0x0:0x0 ] || die "last_car: the player has no last vehicle"
+	calls 1 "ncall 0xD1F0E9882BD42914 $(cells_of "$h")\n"
+	[ "$(reply 1 | awk '{ print $1 }')" = 0x1 ] || die "last_car: $h does not exist"
+	echo "$h"
+}
+
+# Model keys are 64-bit (GET_ENTITY_MODEL gives one); a 32-bit name hash is
+# not a model here. Entities are only created through the async create
+# natives, which need a script task type token and a pinned task the
+# trainer can't provide, so a car is moved, not spawned: place_car
+# HANDLE X Y Z HEADING puts car HANDLE there (SET_ENTITY_COORDS,
+# SET_ENTITY_HEADING, SET_VEHICLE_ON_GROUND_PROPERLY), heading in radians
+# counter-clockwise from +y; fails unless it then stands within 1 m of X Y.
+place_car() {
+	v=$(cells_of "$1")
+	shift
+	cells=$(py -c '
+import sys, struct
+b = lambda x: struct.unpack("<I", struct.pack("<f", float(x)))[0]
+x, y, z, h = sys.argv[1:5]
+print("0x%x 0x%x 0x%x 0x%x" % (b(x) | b(y) << 32, b(z), b(h), b(-1.0)))' "$@")
+	read -r xy z hd m1 <<CELLS
+$cells
+CELLS
+	calls 4 "ncall 0xF9F5FD94F97BC258 $v $xy $z 0 0 0 0 $m1\nncall 0xBA3B9AE430D463F9 $v $hd\nncall 0xFE1F80AD8D9CCCDA $v 0 0 0\nncall 0x6C660BB25792A0F9 $v 0\n"
+	got=$(reply 4 | py -c '
+import sys, struct
+f = lambda u: struct.unpack("<f", struct.pack("<I", u & 0xffffffff))[0]
+c = [int(x, 16) for x in sys.stdin.read().split()]
+print("%.3f %.3f %.3f" % (f(c[0]), f(c[0] >> 32), f(c[1])))')
+	py -c '
+import sys
+x, y = float(sys.argv[1]), float(sys.argv[2]); g = [float(v) for v in sys.argv[3].split()]
+sys.exit(0 if (g[0] - x) ** 2 + (g[1] - y) ** 2 < 1 else 1)' "$1" "$2" "$got" || die "place_car: the car is at $got, not $1 $2"
+	echo "car at $got"
+}
+
+# enter_car HANDLE: the player into car HANDLE's driver seat
+# (SET_PED_INTO_VEHICLE, seat -1); fails unless IS_PED_IN_VEHICLE then says so.
+enter_car() {
+	p=$(player_ped)
+	v=$(cells_of "$1")
+	calls 1 "ncall 0x61E3F9C208A4F29D $p $v 0xffffffffffffffff\n"
+	k=0
+	while :; do
+		calls 1 "ncall 0xD86446245C11B5F8 $p $v 0 0 0\n"
+		[ "$(reply 1 | awk '{ print $1 }')" = 0x1 ] && return 0
+		k=$((k + 1))
+		[ $k -lt 20 ] || die "enter_car: the player is not in $1 after 2 s"
+		sleep 0.1
+	done
+}
+
+# car_lights HANDLE on|full|off: car HANDLE's engine on (SET_VEHICLE_ENGINE_ON,
+# instantly) and its headlights forced on (SET_VEHICLE_LIGHTS 2), on with
+# full beam (SET_VEHICLE_FULLBEAM), or forced off (SET_VEHICLE_LIGHTS 1).
+car_lights() {
+	v=$(cells_of "$1")
+	case "$2" in
+		on) calls 3 "ncall 0x3465D18749B305EB $v 1 1 0\nncall 0x9408EC238C9C66B2 $v 0\nncall 0x6AD351829D60F5F1 $v 2\n" ;;
+		full) calls 3 "ncall 0x3465D18749B305EB $v 1 1 0\nncall 0x6AD351829D60F5F1 $v 2\nncall 0x9408EC238C9C66B2 $v 1\n" ;;
+		off) calls 2 "ncall 0x9408EC238C9C66B2 $v 0\nncall 0x6AD351829D60F5F1 $v 1\n" ;;
+		*) die "car_lights: on, full or off, not '$2'" ;;
+	esac
+}

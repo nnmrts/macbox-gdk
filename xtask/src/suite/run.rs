@@ -220,6 +220,39 @@ impl Run {
                     "frames": [self.rel(&far[0]), self.rel(&near[0])],
                 });
             }
+            "approach" => {
+                // The test's camera, reached from each of `from_cams`: a
+                // light that is on when the camera comes from one side and
+                // off when it comes from the other. Out of photo mode, each
+                // time: only the camera to `from`, 3 s, only the camera back,
+                // `wait` s, brightness of `region`. The value is the largest
+                // difference. Then the spot again, in photo mode.
+                let Some(froms) = t.from_cams.clone().filter(|v| v.len() > 1) else {
+                    bail!("approach needs two or more from_cams")
+                };
+                let wait = std::time::Duration::from_secs_f64(t.wait.unwrap_or(3.0));
+                let (mut lumas, mut frames) = (Vec::new(), Vec::new());
+                g.leave_photo()?;
+                for (i, from) in froms.iter().enumerate() {
+                    g.cam(from)?;
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    g.cam(&spot.cam)?;
+                    std::thread::sleep(wait);
+                    let shots = g.burst(&d.join(format!("from{i}")), 5, 0.2)?;
+                    lumas.push(mean_luma(&shots, t.region())?);
+                    frames.push(self.rel(&shots[0]));
+                }
+                g.goto(spot, &mut |_| {})?;
+                let hi = lumas.iter().cloned().fold(f64::MIN, f64::max);
+                let lo = lumas.iter().cloned().fold(f64::MAX, f64::min);
+                let list = lumas.iter().map(|l| format!("{l:.1}")).collect::<Vec<_>>().join(", ");
+                r = json!({
+                    "value": ((hi - lo) * 10.0).round() / 10.0,
+                    "brightness": lumas.iter().map(|l| (l * 10.0).round() / 10.0).collect::<Vec<_>>(),
+                    "note": format!("brightness by approach: {list}"),
+                    "frames": frames,
+                });
+            }
             "blue_cast" => {
                 let f = d.join("frame.png");
                 std::fs::copy(g.shot()?, &f)?;
