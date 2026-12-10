@@ -28,6 +28,11 @@ pub const WINDOW: usize = 10;
 pub const MIN_RUNS: usize = 3;
 /// Accepted results files remembered (to skip accepting one twice).
 const KEEP_ACCEPTED: usize = 200;
+/// Fewer values than this: no anchor yet (the drift rule waits).
+pub const ANCHOR_MIN: usize = 5;
+/// Anchor spreads the window median may fall behind the anchor before it
+/// is drift (`ratchet_drift` per test, `MACBOX_SUITE_RATCHET_DRIFT`).
+pub const DRIFT: f64 = 1.0;
 
 /// `check`'s exit codes besides 0 (not worse).
 pub const EXIT_WORSE: i32 = 10;
@@ -61,6 +66,17 @@ pub enum Cmd {
         /// Values kept per metric from now on (default: the file's, else 10).
         #[arg(long)]
         window: Option<usize>,
+        /// The owner accepted this level: anchors the new window median is
+        /// worse than move to it (the gate's override does this).
+        #[arg(long)]
+        reset_anchors: bool,
+    },
+    /// Move anchors to their window's current median (all tests, or those
+    /// named as spot:test).
+    ResetAnchor {
+        tests: Vec<String>,
+        #[arg(long)]
+        baseline: Option<PathBuf>,
     },
     /// Print the baseline.
     Show {
@@ -95,6 +111,66 @@ pub struct Entry {
     pub statuses: Vec<String>,
     #[serde(default)]
     pub metrics: BTreeMap<String, Vec<f64>>,
+    /// Per metric: the best window median seen so far, and the window's
+    /// spread then.
+    #[serde(default)]
+    pub anchors: BTreeMap<String, Anchor>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Anchor {
+    pub median: f64,
+    pub spread: f64,
+}
+
+pub fn median(vals: &[f64]) -> f64 {
+    let mut v = vals.to_vec();
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    if n == 0 {
+        f64::NAN
+    } else if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        (v[n / 2 - 1] + v[n / 2]) / 2.0
+    }
+}
+
+fn spread(vals: &[f64]) -> f64 {
+    let lo = vals.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    hi - lo
+}
+
+/// The anchor a window gives (none with too few values).
+fn anchor_of(vals: &[f64]) -> Option<Anchor> {
+    (vals.len() >= ANCHOR_MIN).then(|| Anchor { median: median(vals), spread: spread(vals) })
+}
+
+/// `a` is better than `b` in direction `dir` (only lower / higher count).
+fn better(a: f64, b: f64, dir: Dir) -> bool {
+    match dir {
+        Dir::Lower => a < b,
+        Dir::Higher => a > b,
+        _ => false,
+    }
+}
+
+/// The drift rule: the window with `v` added (as accepting would leave it)
+/// against the anchor. Its median, how far it is behind the anchor (the
+/// worse way), the allowed distance, and whether it is drift.
+pub fn drift(v: f64, vals: &[f64], window: usize, a: Anchor, dir: Dir, factor: f64) -> (f64, f64, f64, bool) {
+    let mut w = vals.to_vec();
+    push_window(&mut w, v, window.max(1));
+    let m = median(&w);
+    let behind = match dir {
+        Dir::Lower => m - a.median,
+        Dir::Higher => a.median - m,
+        _ => 0.0,
+    };
+    // A small floor (2 % of the anchor) for a metric that never moved.
+    let limit = (factor * a.spread).max(0.02 * a.median.abs());
+    (m, behind, limit, matches!(dir, Dir::Lower | Dir::Higher) && behind > limit)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -271,7 +347,20 @@ pub fn margins_from(cfg: Option<&Config>) -> impl Fn(&str, &str) -> Option<f64> 
     }
 }
 
-pub fn check(base: &Baseline, results: &Value, margin: &Margins, max_contended: f64) -> Report {
+/// The drift factor for a test: its `ratchet_drift`, else
+/// `MACBOX_SUITE_RATCHET_DRIFT`, else 1.
+pub fn drifts_from(cfg: Option<&Config>) -> impl Fn(&str) -> f64 + '_ {
+    let env = std::env::var("MACBOX_SUITE_RATCHET_DRIFT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(DRIFT);
+    move |id: &str| {
+        let own = || {
+            let (sid, tid) = id.split_once(':')?;
+            cfg?.spots.iter().find(|s| s.id == sid)?.tests.iter().find(|t| t.id == tid)?.ratchet_drift
+        };
+        own().unwrap_or(env)
+    }
+}
+
+pub fn check(base: &Baseline, results: &Value, margin: &Margins, drift_factor: &dyn Fn(&str) -> f64, max_contended: f64) -> Report {
     let mut r = Report::default();
     let state = results["state"].as_str().unwrap_or("unknown");
     if state != "done" {
@@ -319,7 +408,7 @@ pub fn check(base: &Baseline, results: &Value, margin: &Margins, max_contended: 
             } else {
                 format!("{}..{} ({} runs, margin {})", num(lo), num(hi), vals.len(), num(mg))
             };
-            let word = match verdict {
+            let mut word = match verdict {
                 Verdict::Ok => "ok".to_owned(),
                 Verdict::Better => "better".to_owned(),
                 Verdict::Worse => {
@@ -328,6 +417,21 @@ pub fn check(base: &Baseline, results: &Value, margin: &Margins, max_contended: 
                 }
                 Verdict::Learning => format!("learning ({}/{MIN_RUNS} runs)", vals.len()),
             };
+            // The drift rule against the anchor.
+            if matches!(m.dir, Dir::Lower | Dir::Higher) {
+                match e.anchors.get(m.name) {
+                    Some(&a) if vals.len() >= ANCHOR_MIN => {
+                        let (med, behind, limit, drifted) = drift(v, vals, base.window, a, m.dir, drift_factor(&o.id));
+                        if drifted {
+                            r.worse.push(format!("{label} drift"));
+                            word.push_str(&format!("; DRIFT: median {} is {} behind anchor {} (allowed {})", num(med), num(behind), num(a.median), num(limit)));
+                        } else {
+                            word.push_str(&format!("; anchor {} (median {})", num(a.median), num(med)));
+                        }
+                    }
+                    _ => word.push_str(&format!("; anchor not judged yet ({}/{ANCHOR_MIN})", vals.len().min(ANCHOR_MIN))),
+                }
+            }
             r.line(&label, &num(v), &range, &word);
         }
         if !passing(&o.status) {
@@ -357,8 +461,10 @@ fn push_window<T>(v: &mut Vec<T>, x: T, window: usize) {
 }
 
 /// Adds a finished run's values and statuses (tests that errored or were
-/// contended are left out). `key` names the run; a key accepted before is skipped.
-pub fn accept(base: &mut Baseline, results: &Value, key: &str) -> Result<String> {
+/// contended are left out). `key` names the run; a key accepted before is
+/// skipped. Anchors move to a better window median; with `reset` (the
+/// owner's override) also to a worse one.
+pub fn accept_run(base: &mut Baseline, results: &Value, key: &str, reset: bool) -> Result<String> {
     let state = results["state"].as_str().unwrap_or("unknown");
     if state != "done" {
         bail!("{key}: the run ended {state}, not accepted");
@@ -376,7 +482,17 @@ pub fn accept(base: &mut Baseline, results: &Value, key: &str) -> Result<String>
         push_window(&mut e.statuses, o.status, w);
         for m in o.metrics {
             if let Some(v) = m.value {
-                push_window(e.metrics.entry(m.name.to_owned()).or_default(), v, w);
+                let vals = e.metrics.entry(m.name.to_owned()).or_default();
+                push_window(vals, v, w);
+                if let Some(now) = anchor_of(vals) {
+                    let moves = match e.anchors.get(m.name) {
+                        None => true,
+                        Some(a) => better(now.median, a.median, m.dir) || (reset && better(a.median, now.median, m.dir)),
+                    };
+                    if moves {
+                        e.anchors.insert(m.name.to_owned(), now);
+                    }
+                }
             }
         }
         n += 1;
@@ -442,7 +558,8 @@ pub fn main(root: &Path, cmd: Cmd) -> Result<()> {
             let base = load(&path)?;
             let cfg = super::config::load(root).ok();
             let margins = margins_from(cfg.as_ref());
-            let r = check(&base, &read_results(&results)?, &margins, max_contended);
+            let drifts = drifts_from(cfg.as_ref());
+            let r = check(&base, &read_results(&results)?, &margins, &drifts, max_contended);
             println!("ratchet: {} against {}", results.display(), path.display());
             for l in &r.lines {
                 println!("  {l}");
@@ -455,7 +572,7 @@ pub fn main(root: &Path, cmd: Cmd) -> Result<()> {
             std::io::stdout().flush()?;
             std::process::exit(r.exit_code());
         }
-        Cmd::Accept { results, baseline, window } => {
+        Cmd::Accept { results, baseline, window, reset_anchors } => {
             let path = baseline.unwrap_or_else(default_path);
             let mut base = load(&path)?;
             if let Some(w) = window {
@@ -465,7 +582,7 @@ pub fn main(root: &Path, cmd: Cmd) -> Result<()> {
             let mut failed = 0;
             for f in &results {
                 let key = std::fs::canonicalize(f).unwrap_or_else(|_| f.clone()).display().to_string();
-                match read_results(f).and_then(|v| accept(&mut base, &v, &key)) {
+                match read_results(f).and_then(|v| accept_run(&mut base, &v, &key, reset_anchors)) {
                     Ok(msg) => println!("ratchet: {msg}"),
                     Err(e) => {
                         println!("ratchet: {e:#}");
@@ -479,6 +596,32 @@ pub fn main(root: &Path, cmd: Cmd) -> Result<()> {
                 bail!("{failed} of {} files not accepted", results.len());
             }
             Ok(())
+        }
+        Cmd::ResetAnchor { tests, baseline } => {
+            let path = baseline.unwrap_or_else(default_path);
+            let mut base = load(&path)?;
+            for t in &tests {
+                if !base.tests.contains_key(t) {
+                    bail!("{t}: not in the baseline");
+                }
+            }
+            for (id, e) in &mut base.tests {
+                if !tests.is_empty() && !tests.contains(id) {
+                    continue;
+                }
+                for (m, vals) in &e.metrics {
+                    match anchor_of(vals) {
+                        Some(a) => {
+                            e.anchors.insert(m.clone(), a);
+                            println!("ratchet: {id} {m}: anchor {} (spread {})", num(a.median), num(a.spread));
+                        }
+                        None => {
+                            e.anchors.remove(m);
+                        }
+                    }
+                }
+            }
+            save(&path, &base)
         }
         Cmd::Show { baseline } => {
             let path = baseline.unwrap_or_else(default_path);
@@ -494,7 +637,8 @@ pub fn main(root: &Path, cmd: Cmd) -> Result<()> {
                     let lo = vals.iter().copied().fold(f64::INFINITY, f64::min);
                     let hi = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                     let list: Vec<String> = vals.iter().map(|v| num(*v)).collect();
-                    println!("    {m}: {}..{} [{}]", num(lo), num(hi), list.join(", "));
+                    let anchor = e.anchors.get(m).map(|a| format!(", anchor {} (spread {})", num(a.median), num(a.spread))).unwrap_or_default();
+                    println!("    {m}: {}..{} median {}{anchor} [{}]", num(lo), num(hi), num(median(vals)), list.join(", "));
                 }
             }
             Ok(())
@@ -647,6 +791,14 @@ mod tests {
         None
     }
 
+    fn drift1(_: &str) -> f64 {
+        1.0
+    }
+
+    fn accept(b: &mut Baseline, r: &Value, key: &str) -> Result<String> {
+        accept_run(b, r, key, false)
+    }
+
     #[test]
     fn directions_from_limits() {
         let r = results(vec![lower(1.0), higher(9.0, "pass"), sanity(14.0, 0.5, "pass"), test("a", "probe", "water_probe", "pass", Some(0.0), json!({}))]);
@@ -663,13 +815,13 @@ mod tests {
         // Baseline 2..4 over 10 runs: margin 1 spread = 2, so up to 6 is fine.
         let runs: Vec<_> = (0..10).map(|i| vec![lower(2.0 + (i % 3) as f64)]).collect();
         let b = seeded(&runs);
-        assert!(check(&b, &results(vec![lower(5.9)]), &none, MAX_CONTENDED).worse.is_empty());
-        assert_eq!(check(&b, &results(vec![lower(6.1)]), &none, MAX_CONTENDED).worse, vec!["a:spikes value"]);
-        let r = check(&b, &results(vec![lower(1.0)]), &none, MAX_CONTENDED);
-        assert!(r.worse.is_empty() && r.lines[0].ends_with("better"));
+        assert!(check(&b, &results(vec![lower(5.9)]), &none, &drift1, MAX_CONTENDED).worse.is_empty());
+        assert_eq!(check(&b, &results(vec![lower(6.1)]), &none, &drift1, MAX_CONTENDED).worse, vec!["a:spikes value"]);
+        let r = check(&b, &results(vec![lower(1.0)]), &none, &drift1, MAX_CONTENDED);
+        assert!(r.worse.is_empty() && r.lines[0].contains(" better; anchor 3 "));
         // A margin from spots.toml replaces the computed one.
         let tight = |_: &str, _: &str| Some(0.5);
-        assert_eq!(check(&b, &results(vec![lower(4.6)]), &tight, MAX_CONTENDED).exit_code(), EXIT_WORSE);
+        assert_eq!(check(&b, &results(vec![lower(4.6)]), &tight, &drift1, MAX_CONTENDED).exit_code(), EXIT_WORSE);
     }
 
     #[test]
@@ -677,12 +829,12 @@ mod tests {
         let runs: Vec<_> = (0..10).map(|i| vec![higher(10.0 + (i % 2) as f64, "pass"), sanity(14.0 + (i % 2) as f64, 0.4 + 0.1 * (i % 2) as f64, "pass")]).collect();
         let b = seeded(&runs);
         // Light 10..11 (margin 1): 9.1 fine, 8.9 worse.
-        assert!(check(&b, &results(vec![higher(9.1, "pass")]), &none, MAX_CONTENDED).worse.is_empty());
-        assert_eq!(check(&b, &results(vec![higher(8.9, "pass")]), &none, MAX_CONTENDED).worse, vec!["a:light value"]);
+        assert!(check(&b, &results(vec![higher(9.1, "pass")]), &none, &drift1, MAX_CONTENDED).worse.is_empty());
+        assert_eq!(check(&b, &results(vec![higher(8.9, "pass")]), &none, &drift1, MAX_CONTENDED).worse, vec!["a:light value"]);
         // Sanity: fps 14..15, moving 0.4..0.5 (margin 0.1).
-        assert!(check(&b, &results(vec![sanity(13.5, 0.55, "pass")]), &none, MAX_CONTENDED).worse.is_empty());
-        assert_eq!(check(&b, &results(vec![sanity(14.0, 0.65, "pass")]), &none, MAX_CONTENDED).worse, vec!["a:sanity moving"]);
-        assert_eq!(check(&b, &results(vec![sanity(12.0, 0.4, "pass")]), &none, MAX_CONTENDED).worse, vec!["a:sanity fps"]);
+        assert!(check(&b, &results(vec![sanity(13.5, 0.55, "pass")]), &none, &drift1, MAX_CONTENDED).worse.is_empty());
+        assert_eq!(check(&b, &results(vec![sanity(14.0, 0.65, "pass")]), &none, &drift1, MAX_CONTENDED).worse, vec!["a:sanity moving"]);
+        assert_eq!(check(&b, &results(vec![sanity(12.0, 0.4, "pass")]), &none, &drift1, MAX_CONTENDED).worse, vec!["a:sanity fps"]);
     }
 
     #[test]
@@ -702,30 +854,30 @@ mod tests {
     fn fail_blocks_only_when_it_always_passed() {
         let always: Vec<_> = (0..4).map(|_| vec![higher(10.0, "pass")]).collect();
         let b = seeded(&always);
-        let r = check(&b, &results(vec![higher(10.0, "fail")]), &none, MAX_CONTENDED);
+        let r = check(&b, &results(vec![higher(10.0, "fail")]), &none, &drift1, MAX_CONTENDED);
         assert_eq!(r.worse, vec!["a:light status"]);
         // Failed once in the baseline: a fail does not block (its value still
         // counts).
         let mut flaky = always.clone();
         flaky[1] = vec![higher(10.0, "fail")];
         let b = seeded(&flaky);
-        assert_eq!(check(&b, &results(vec![higher(10.0, "fail")]), &none, MAX_CONTENDED).exit_code(), 0);
+        assert_eq!(check(&b, &results(vec![higher(10.0, "fail")]), &none, &drift1, MAX_CONTENDED).exit_code(), 0);
         // Too few baseline runs to know.
         let b = seeded(&always[..2]);
-        assert_eq!(check(&b, &results(vec![higher(10.0, "fail")]), &none, MAX_CONTENDED).exit_code(), 0);
+        assert_eq!(check(&b, &results(vec![higher(10.0, "fail")]), &none, &drift1, MAX_CONTENDED).exit_code(), 0);
     }
 
     #[test]
     fn error_and_unfinished_runs_are_infra() {
         let b = seeded(&[vec![lower(1.0)], vec![lower(1.0)], vec![lower(1.0)]]);
-        let r = check(&b, &results(vec![test("a", "spikes", "spikes", "error", None, json!({"max": 10.0}))]), &none, MAX_CONTENDED);
+        let r = check(&b, &results(vec![test("a", "spikes", "spikes", "error", None, json!({"max": 10.0}))]), &none, &drift1, MAX_CONTENDED);
         assert_eq!(r.exit_code(), EXIT_INFRA);
         let mut res = results(vec![lower(1.0)]);
         res["state"] = json!("error");
-        assert_eq!(check(&b, &res, &none, MAX_CONTENDED).exit_code(), EXIT_INFRA);
+        assert_eq!(check(&b, &res, &none, &drift1, MAX_CONTENDED).exit_code(), EXIT_INFRA);
         assert!(accept(&mut Baseline::default(), &res, "x").is_err());
         // Worse wins over infra.
-        let r = check(&b, &results(vec![lower(5.0), test("a", "other", "spikes", "error", None, json!({}))]), &none, MAX_CONTENDED);
+        let r = check(&b, &results(vec![lower(5.0), test("a", "other", "spikes", "error", None, json!({}))]), &none, &drift1, MAX_CONTENDED);
         assert_eq!(r.exit_code(), EXIT_WORSE);
     }
 
@@ -733,7 +885,7 @@ mod tests {
     fn new_tests_pass_and_learn() {
         let mut b = seeded(&[vec![lower(1.0)]]);
         let r = results(vec![lower(1.0), higher(3.0, "fail")]);
-        assert_eq!(check(&b, &r, &none, MAX_CONTENDED).exit_code(), 0);
+        assert_eq!(check(&b, &r, &none, &drift1, MAX_CONTENDED).exit_code(), 0);
         accept(&mut b, &r, "next").unwrap();
         assert_eq!(b.tests["a:light"].metrics["value"], vec![3.0]);
         assert_eq!(b.tests["a:light"].statuses, vec!["fail"]);
@@ -769,7 +921,7 @@ mod tests {
         let mut b = seeded(&runs);
         // One of four contended (not more than a quarter): judged without it.
         let r = results(vec![busy(lower(50.0)), higher(10.0, "pass"), sanity(14.0, 0.4, "pass"), test("a", "x", "misses", "pass", Some(0.0), json!({"max": 0.0}))]);
-        let rep = check(&b, &r, &none, MAX_CONTENDED);
+        let rep = check(&b, &r, &none, &drift1, MAX_CONTENDED);
         assert_eq!(rep.exit_code(), 0);
         assert!(rep.lines[0].ends_with("contended, not judged"));
         accept(&mut b, &r, "busy1").unwrap();
@@ -777,12 +929,72 @@ mod tests {
         assert_eq!(b.tests["a:light"].metrics["value"].len(), 5);
         // Two of four: the machine was busy.
         let r = results(vec![busy(lower(50.0)), busy(higher(1.0, "fail")), sanity(14.0, 0.4, "pass"), test("a", "x", "misses", "pass", Some(0.0), json!({"max": 0.0}))]);
-        let rep = check(&b, &r, &none, MAX_CONTENDED);
+        let rep = check(&b, &r, &none, &drift1, MAX_CONTENDED);
         assert_eq!(rep.exit_code(), EXIT_INFRA);
         assert!(rep.infra[0].starts_with("machine busy: 2 of 4"));
         // A real regression elsewhere still blocks.
         let r = results(vec![busy(lower(50.0)), busy(higher(1.0, "fail")), sanity(14.0, 3.0, "pass"), test("a", "x", "misses", "pass", Some(0.0), json!({"max": 0.0}))]);
-        assert_eq!(check(&b, &r, &none, MAX_CONTENDED).exit_code(), EXIT_WORSE);
+        assert_eq!(check(&b, &r, &none, &drift1, MAX_CONTENDED).exit_code(), EXIT_WORSE);
+    }
+
+    #[test]
+    fn slow_slide_is_drift() {
+        // Ten runs around 10 (9.5..10.5): anchor 10, spread 1.
+        let mut b = seeded(&(0..10).map(|i| vec![lower(9.5 + (i % 3) as f64 * 0.5)]).collect::<Vec<_>>());
+        assert_eq!(b.tests["a:spikes"].anchors["value"], Anchor { median: 10.0, spread: 1.0 });
+        // Each run just inside the window's margin: the window rule never
+        // blocks, the drift rule does once the median slid a spread.
+        let mut blocked = None;
+        for i in 0..30 {
+            let e = &b.tests["a:spikes"];
+            let vals = &e.metrics["value"];
+            let (_, margin, _, hi) = judge(0.0, vals, Dir::Lower, None);
+            let r = results(vec![lower(hi + 0.5 * margin)]);
+            let rep = check(&b, &r, &none, &drift1, MAX_CONTENDED);
+            if rep.exit_code() != 0 {
+                blocked = Some((i, rep));
+                break;
+            }
+            accept(&mut b, &r, &format!("slide{i}")).unwrap();
+        }
+        let (i, rep) = blocked.expect("the slide never blocked");
+        assert!(i > 0);
+        assert_eq!(rep.worse, vec!["a:spikes value drift"]);
+        assert!(rep.lines[0].contains("DRIFT"));
+        // The anchor never moved the worse way.
+        assert_eq!(b.tests["a:spikes"].anchors["value"].median, 10.0);
+    }
+
+    #[test]
+    fn improvement_moves_the_anchor_and_override_resets_it() {
+        let mut b = seeded(&(0..5).map(|_| vec![higher(10.0, "pass")]).collect::<Vec<_>>());
+        assert_eq!(b.tests["a:light"].anchors["value"].median, 10.0);
+        for i in 0..10 {
+            accept(&mut b, &results(vec![higher(20.0 + (i % 2) as f64, "pass")]), &format!("up{i}")).unwrap();
+        }
+        assert_eq!(b.tests["a:light"].anchors["value"], Anchor { median: 20.5, spread: 1.0 });
+        // Back down to 15 by the owner's override: the anchor follows only
+        // with the reset.
+        for i in 0..6 {
+            accept(&mut b, &results(vec![higher(15.0, "pass")]), &format!("down{i}")).unwrap();
+        }
+        assert_eq!(b.tests["a:light"].anchors["value"].median, 20.5);
+        assert!(check(&b, &results(vec![higher(15.0, "pass")]), &none, &drift1, MAX_CONTENDED).worse.contains(&"a:light value drift".to_owned()));
+        accept_run(&mut b, &results(vec![higher(15.0, "pass")]), "override", true).unwrap();
+        assert_eq!(b.tests["a:light"].anchors["value"].median, 15.0);
+        assert_eq!(check(&b, &results(vec![higher(15.0, "pass")]), &none, &drift1, MAX_CONTENDED).exit_code(), 0);
+    }
+
+    #[test]
+    fn few_values_no_anchor() {
+        let b = seeded(&(0..4).map(|_| vec![lower(1.0)]).collect::<Vec<_>>());
+        assert!(b.tests["a:spikes"].anchors.is_empty());
+        let rep = check(&b, &results(vec![lower(1.0)]), &none, &drift1, MAX_CONTENDED);
+        assert_eq!(rep.exit_code(), 0);
+        assert!(rep.lines[0].contains("anchor not judged yet (4/5)"));
+        assert!(!drift(3.0, &[1.0; 5], 10, Anchor { median: 1.0, spread: 0.5 }, Dir::Lower, 1.0).3);
+        assert!(drift(3.0, &[1.0, 3.0, 3.0, 3.0, 1.0], 5, Anchor { median: 1.0, spread: 0.5 }, Dir::Lower, 1.0).3);
+        assert!((median(&[3.0, 1.0, 2.0, 10.0]) - 2.5).abs() < 1e-12);
     }
 
     fn commits() -> Vec<Commit> {

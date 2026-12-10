@@ -116,7 +116,7 @@ esac
 
 # The owner's override for a run that does not pass: say so and pass.
 overridden() {
-	[ "$RATCHET" = 1 ] && [ -s "${R:-}" ] && xtask suite ratchet accept "$R" --baseline "$BASELINE" 2>&1 | relay
+	[ "$RATCHET" = 1 ] && [ -s "${R:-}" ] && xtask suite ratchet accept "$R" --baseline "$BASELINE" --reset-anchors 2>&1 | relay
 	echo "macbox-gate: overridden by owner for ${over#run }"
 	exit 0
 }

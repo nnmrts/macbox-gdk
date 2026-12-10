@@ -109,6 +109,10 @@ pub struct Test {
     /// every metric, or a table per metric (`sanity`: `fps`, `moving`).
     #[serde(default)]
     pub ratchet_margin: Option<RatchetMargin>,
+    /// The ratchet's drift rule: how many anchor spreads the window median
+    /// may fall behind the anchor (default `MACBOX_SUITE_RATCHET_DRIFT`, 1).
+    #[serde(default)]
+    pub ratchet_drift: Option<f64>,
     /// Where this test runs instead of the spot's own place, time or camera
     /// (any left out: the spot's).
     #[serde(default)]
