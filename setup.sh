@@ -123,8 +123,13 @@ fi
 # a process without a valid code signature, and a source build of Wine is
 # unsigned. An ad hoc signature is enough. Signing replaces the file, so Wine
 # makes fresh links to it. Checked on every run, as installs that are already
-# up to date are never rebuilt.
-for loader in "$WINE_DIR/bin/wine" "$WINE_DIR/lib/wine/x86_64-unix/wine"; do
+# up to date are never rebuilt. CrossOver's Wine can also start a program
+# through a link to wine-preloader, so that is signed too where the build has
+# one (ported from WinMac, github.com/sahib453/WinMac, GPL-3.0-or-later,
+# tools/macos/winmac.sh at commit 3dda229; Copyright (C) 2026 WinMac
+# contributors).
+for loader in "$WINE_DIR/bin/wine" "$WINE_DIR/lib/wine/x86_64-unix/wine" "$WINE_DIR/lib/wine/x86_64-unix/wine-preloader"; do
+  [[ -f "$loader" ]] || continue
   codesign --verify "$loader" 2> /dev/null && continue
   say "signing ${loader#$WINE_DIR/}"
   codesign -f -s - "$loader" > /dev/null || die "could not sign $loader (codesign's message is above). Run ./setup.sh again once that's fixed"
