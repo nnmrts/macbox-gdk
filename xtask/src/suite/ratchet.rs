@@ -309,6 +309,9 @@ pub struct Report {
     pub lines: Vec<String>,
     /// Metrics and statuses that got worse.
     pub worse: Vec<String>,
+    /// The same in plain words with value and limit: `dock:trees value 4
+    /// (allowed at most 3)`.
+    pub blocked: Vec<String>,
     /// Why the run cannot be judged (tests that errored, an unfinished run).
     pub infra: Vec<String>,
 }
@@ -413,6 +416,12 @@ pub fn check(base: &Baseline, results: &Value, margin: &Margins, drift_factor: &
                 Verdict::Better => "better".to_owned(),
                 Verdict::Worse => {
                     r.worse.push(label.clone());
+                    let allowed = match m.dir {
+                        Dir::Lower => format!("at most {}", num(hi + mg)),
+                        Dir::Higher => format!("at least {}", num(lo - mg)),
+                        _ => format!("{}..{}", num(lo - mg), num(hi + mg)),
+                    };
+                    r.blocked.push(format!("{label} {} (allowed {allowed})", num(v)));
                     "WORSE".to_owned()
                 }
                 Verdict::Learning => format!("learning ({}/{MIN_RUNS} runs)", vals.len()),
@@ -424,6 +433,7 @@ pub fn check(base: &Baseline, results: &Value, margin: &Margins, drift_factor: &
                         let (med, behind, limit, drifted) = drift(v, vals, base.window, a, m.dir, drift_factor(&o.id));
                         if drifted {
                             r.worse.push(format!("{label} drift"));
+                            r.blocked.push(format!("{label} median {} drifted {} from anchor {} (allowed {})", num(med), num(behind), num(a.median), num(limit)));
                             word.push_str(&format!("; DRIFT: median {} is {} behind anchor {} (allowed {})", num(med), num(behind), num(a.median), num(limit)));
                         } else {
                             word.push_str(&format!("; anchor {} (median {})", num(a.median), num(med)));
@@ -440,6 +450,7 @@ pub fn check(base: &Baseline, results: &Value, margin: &Margins, drift_factor: &
             let hist = format!("passed {passes} of {n} baseline runs");
             if n >= MIN_RUNS && passes == n {
                 r.worse.push(format!("{} status", o.id));
+                r.blocked.push(format!("{} {} (passed in all {n} baseline runs)", o.id, o.status));
                 r.line(&format!("{} status", o.id), &o.status, &hist, "WORSE");
             } else {
                 r.line(&format!("{} status", o.id), &o.status, &hist, "ok (fails in the baseline too)");
@@ -566,7 +577,10 @@ pub fn main(root: &Path, cmd: Cmd) -> Result<()> {
             }
             match r.exit_code() {
                 0 => println!("ratchet: nothing worse than the baseline"),
-                EXIT_WORSE => println!("ratchet: worse than the baseline: {}", r.worse.join(", ")),
+                EXIT_WORSE => {
+                    println!("ratchet: worse than the baseline: {}", r.worse.join(", "));
+                    println!("ratchet: blocked: {}", r.blocked.join("; "));
+                }
                 _ => println!("ratchet: could not judge: {}", r.infra.join("; ")),
             }
             std::io::stdout().flush()?;
@@ -816,7 +830,9 @@ mod tests {
         let runs: Vec<_> = (0..10).map(|i| vec![lower(2.0 + (i % 3) as f64)]).collect();
         let b = seeded(&runs);
         assert!(check(&b, &results(vec![lower(5.9)]), &none, &drift1, MAX_CONTENDED).worse.is_empty());
-        assert_eq!(check(&b, &results(vec![lower(6.1)]), &none, &drift1, MAX_CONTENDED).worse, vec!["a:spikes value"]);
+        let r = check(&b, &results(vec![lower(6.1)]), &none, &drift1, MAX_CONTENDED);
+        assert_eq!(r.worse, vec!["a:spikes value"]);
+        assert_eq!(r.blocked, vec!["a:spikes value 6.1 (allowed at most 6)"]);
         let r = check(&b, &results(vec![lower(1.0)]), &none, &drift1, MAX_CONTENDED);
         assert!(r.worse.is_empty() && r.lines[0].contains(" better; anchor 3 "));
         // A margin from spots.toml replaces the computed one.
@@ -830,7 +846,9 @@ mod tests {
         let b = seeded(&runs);
         // Light 10..11 (margin 1): 9.1 fine, 8.9 worse.
         assert!(check(&b, &results(vec![higher(9.1, "pass")]), &none, &drift1, MAX_CONTENDED).worse.is_empty());
-        assert_eq!(check(&b, &results(vec![higher(8.9, "pass")]), &none, &drift1, MAX_CONTENDED).worse, vec!["a:light value"]);
+        let r = check(&b, &results(vec![higher(8.9, "pass")]), &none, &drift1, MAX_CONTENDED);
+        assert_eq!(r.worse, vec!["a:light value"]);
+        assert_eq!(r.blocked, vec!["a:light value 8.9 (allowed at least 9)"]);
         // Sanity: fps 14..15, moving 0.4..0.5 (margin 0.1).
         assert!(check(&b, &results(vec![sanity(13.5, 0.55, "pass")]), &none, &drift1, MAX_CONTENDED).worse.is_empty());
         assert_eq!(check(&b, &results(vec![sanity(14.0, 0.65, "pass")]), &none, &drift1, MAX_CONTENDED).worse, vec!["a:sanity moving"]);
@@ -856,6 +874,7 @@ mod tests {
         let b = seeded(&always);
         let r = check(&b, &results(vec![higher(10.0, "fail")]), &none, &drift1, MAX_CONTENDED);
         assert_eq!(r.worse, vec!["a:light status"]);
+        assert_eq!(r.blocked, vec!["a:light fail (passed in all 4 baseline runs)"]);
         // Failed once in the baseline: a fail does not block (its value still
         // counts).
         let mut flaky = always.clone();

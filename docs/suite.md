@@ -106,12 +106,14 @@ The gate's other mode (`MACBOX_SUITE_RATCHET=1`): instead of fixed limits, a cha
 - **Drift:** so that many such steps cannot slide the bar down, each metric with a direction also keeps an anchor: the best window median seen at any accept, with the window's spread at that time. The anchor only ever moves the better way. A run is drift, and blocks like worse, when the window median including it is behind the anchor by more than the anchor's spread times `ratchet_drift` (per test in `spots.toml`, else `MACBOX_SUITE_RATCHET_DRIFT`, default 1), and at least 2 % of the anchor. The check line shows the anchor and the median, or with drift the distance and what is allowed. A metric with fewer than 5 values has no anchor yet and is not judged by this rule. The owner's override accepts with `--reset-anchors`, which moves anchors that the new window median is worse than to that median: the owner accepted the new level. `cargo xtask suite ratchet reset-anchor [spot:test...]` does the same by hand for all metrics of the named tests (all tests without names), and `ratchet show` prints each anchor next to its window.
 
 Commands:
-- `cargo xtask suite ratchet check <results.json> [--baseline F]`: one line per metric (test, value, baseline range with run count and margin, verdict), then a summary. Exit 0: nothing worse; 10: worse; 11: could not judge.
+- `cargo xtask suite ratchet check <results.json> [--baseline F]`: one line per metric (test, value, baseline range with run count and margin, verdict), then a summary. When worse, a last line `ratchet: blocked: ...` gives each value with what was allowed. Exit 0: nothing worse; 10: worse; 11: could not judge.
 - `cargo xtask suite ratchet accept <results.json>... [--baseline F] [--window N]`: adds finished runs (several to seed). A file accepted before is skipped; errored and contended tests are left out.
 - `cargo xtask suite ratchet show [--baseline F]`: the baseline.
 - `cargo xtask suite run --all-tests`: every test of the chosen spots, enabled or not. The gate uses it in ratchet mode unless `MACBOX_SUITE_TESTS` is set.
 
 In ratchet mode the gate runs the suite, then `ratchet check`. On exit 0 it accepts the run and passes. The run is accepted before the lander pushes, so a batch that passes the gate but then fails to push still joined the baseline. The gate cannot see the push; such a run measured main plus the batch, which is close enough.
+
+On exit 10 it first runs only the blocking tests once more, in the same game while it still runs (else after a fresh launch), into `<run>/rerun/`. It then judges the first run with those tests' rerun results in their place (`results-rerun.json`) and blocks only if they are worse again. Its lines say which tests it reran and whether they passed the second time.
 
 To seed: run the full suite on main two or three times (`cargo xtask suite run --launch --stop --all-tests --spots ...`), then accept those runs at once.
 

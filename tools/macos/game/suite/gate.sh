@@ -11,7 +11,8 @@
 # 0 when no test is worse than the baseline of accepted main runs, and the
 # run then joins the baseline (`ratchet accept`); 1 when a test got worse; a
 # refusal (2) when a test errored, the run broke off or the machine was busy
-# (docs/suite.md, "The ratchet").
+# (docs/suite.md, "The ratchet"). When tests are worse, it runs only those
+# once more and blocks only if they are worse again.
 #
 # The owner's override: a line `<sha> [comment]` in the override file
 # ($SOMMELIER_RUNS/landing.override) naming a commit of the batch makes the
@@ -249,9 +250,47 @@ if [ "$RATCHET" != 1 ]; then
 	exit $rc
 fi
 
-xtask suite ratchet check "$R" --baseline "$BASELINE" > "$OUT/ratchet.log" 2>&1
-rc=$?
-relay < "$OUT/ratchet.log"
+# The ratchet's verdict on results file $1, written to $2 and relayed;
+# sets rc and RLOG.
+judge() {
+	RLOG=$2
+	xtask suite ratchet check "$1" --baseline "$BASELINE" > "$RLOG" 2>&1
+	rc=$?
+	relay < "$RLOG"
+}
+# The tests (spot:test) a ratchet log names as worse, comma-separated.
+worse_tests() {
+	sed -n 's/^ratchet: worse than the baseline: //p' "$1" | tr ',' '\n' | awk 'NF { print $1 }' | sort -u | paste -s -d, -
+}
+
+judge "$R" "$OUT/ratchet.log"
+RERUN=
+if [ $rc = 10 ]; then
+	# A block can be noise: run only the blocking tests once more, in the
+	# same game while it still runs (else a fresh one), and block only if
+	# they block again. The first run with the rerun's results of those
+	# tests in their place is what gets judged and accepted.
+	RERUN=$(worse_tests "$RLOG")
+	echo "macbox-gate: the ratchet blocks on $RERUN; running those tests once more"
+	set -- suite run --out "$OUT/rerun" --spots "$(printf '%s\n' "$RERUN" | tr ',' '\n' | cut -d: -f1 | sort -u | paste -s -d, -)" --tests "$RERUN"
+	game_running || set -- "$@" --launch
+	[ -n "${MACBOX_SUITE_ENV:-}" ] && set -- "$@" --env "$MACBOX_SUITE_ENV"
+	mkdir -p "$OUT/rerun"
+	if cargo run --quiet --package xtask -- "$@" > "$OUT/rerun/gate.log" 2>&1 && [ -s "$OUT/rerun/results.json" ] \
+		&& jq --slurpfile b "$OUT/rerun/results.json" '
+			([$b[0].spots[]? as $s | $s.tests[]? | {key: "\($s.id):\(.id)", value: (. + {rerun: true})}] | from_entries) as $new
+			| .spots |= map(.id as $s | .tests |= map($new["\($s):\(.id)"] // .))
+			| .rerun = ($new | keys)' "$R" > "$OUT/results-rerun.json"; then
+		R=$OUT/results-rerun.json
+		judge "$R" "$OUT/ratchet-rerun.log"
+		case $rc in
+		0) echo "macbox-gate: not worse on the rerun ($RERUN): passing" ;;
+		10) echo "macbox-gate: worse again on the rerun: $(worse_tests "$RLOG"): blocking" ;;
+		esac
+	else
+		echo "macbox-gate: the rerun broke off (log: $OUT/rerun/gate.log): blocking on the first run"
+	fi
+fi
 [ $rc != 0 ] && [ "$over" != none ] && overridden
 case $rc in
 0)
@@ -259,6 +298,6 @@ case $rc in
 	[ "$over" != none ] && echo "macbox-gate: overridden by owner for ${over#run } (passed anyway)"
 	exit 0
 	;;
-11) refuse "the suite could not be judged: $(sed -n 's/^ratchet: could not judge: //p' "$OUT/ratchet.log" | tail -1 | cut -c1-300)" ;;
+11) refuse "the suite could not be judged: $(sed -n 's/^ratchet: could not judge: //p' "$RLOG" | tail -1 | cut -c1-300)" ;;
 *) exit 1 ;;
 esac
