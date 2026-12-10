@@ -26,7 +26,7 @@ Presets (--preset <name>, auto-selected from Mac RAM if omitted; explicit flags 
   bench       Benchmark:     Series S, 1280x720, no retina, max tex 256, FG off, stats=2, log=info
 
 Console & Backend:
-  --console <series-s|series-x>   Emulated console profile (default: series-x, or preset)
+  --console <series-s|series-x>   Emulated console profile (default: series-s, or preset)
   --gpu <metal|d3d12>             GPU backend (default: metal)
   --no-execute                    Pass to gdk-run without --execute
 
