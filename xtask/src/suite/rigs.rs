@@ -601,7 +601,15 @@ fn sommelier_bin() -> Option<PathBuf> {
     })
 }
 
-const SETUP: &str = "To send it: put the `sommelier` client on PATH, and set SOMMELIER_URL (the hub, e.g. wss://HOST) and SOMMELIER_TOKEN_FILE (a file holding your member token; ask the hub's owner for one). See docs/sommelier.md.";
+const SETUP: &str = "To send it: put the `sommelier` client on PATH, and set SOMMELIER_URL (the hub, e.g. wss://HOST) and SOMMELIER_TOKEN_FILE (a file holding your member token; ask the hub's owner for one). See docs/suite.md, \"Sharing needs a member token\".";
+
+/// What a member who joined with a key needs, for the hub's refusal.
+const NEEDS_TOKEN: &str = "The hub refused the line: a member who joined with a key starts at tier 0, and tier 0 may not send chat messages, on topic rigs neither. To share, ask the hub's owner privately for a member token, save it in a file only you can read, set SOMMELIER_TOKEN_FILE to that file, check with `sommelier whoami`, and run `cargo xtask suite share` again. Details: docs/suite.md, \"Sharing needs a member token\".";
+
+/// Whether the hub's answer is a refusal for the sender's tier.
+pub fn tier_refused(stderr: &str) -> bool {
+    stderr.contains("tier 0 may not") || stderr.contains("no tier:")
+}
 
 /// `suite share`: the line for a run (default: the newest), sent to the hub
 /// with topic `rigs`, or only printed with `dry_run`. A run without a
@@ -653,7 +661,11 @@ pub fn share(run: Option<PathBuf>, dry_run: bool, allow_dirty: bool) -> Result<(
     let o = Command::new(bin).args(["send", "CHAT", &l, "--topic", "rigs"]).output().with_context(|| format!("running {}", bin.display()))?;
     if !o.status.success() {
         println!("{l}");
-        bail!("sommelier send failed: {}", String::from_utf8_lossy(&o.stderr).trim());
+        let err = String::from_utf8_lossy(&o.stderr);
+        if tier_refused(&err) {
+            bail!("{NEEDS_TOKEN}\n(hub: {})", err.trim());
+        }
+        bail!("sommelier send failed: {}", err.trim());
     }
     println!("{l}");
     println!("sent {}", String::from_utf8_lossy(&o.stdout).trim());
@@ -1267,6 +1279,13 @@ mod tests {
         assert!(!comparable(&m5, Some("M5"), Some(26)), "another macOS major");
         assert!(!comparable(&e("rig: Apple M5 | 1/1 pass"), Some("M5"), Some(27)), "no macOS in the line");
         assert!(!comparable(&m5, None, Some(27)), "this Mac unknown");
+    }
+
+    #[test]
+    fn knows_the_hubs_tier_refusal() {
+        assert!(tier_refused("sommelier: error: tier 0 may not use the message kind CHAT: a new key may only use whoami, ..."));
+        assert!(tier_refused("sommelier: error: no tier: this key has no standing (revoked, ...), it may not use the message kind CHAT"));
+        assert!(!tier_refused("sommelier: error: rate limit: slow down"));
     }
 
     #[test]

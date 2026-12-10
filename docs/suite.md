@@ -51,7 +51,7 @@ The pieces:
 	- the passes (`info` tests are not counted).
 
 	The hub adds your handle. Nothing else from the run goes out: no paths, notes, errors, launch environment, Mac model or display. Spots that do not fit are dropped from the end of the values list first, then of the fps and tests lists, counted as `+N more`. A run without a commit is refused, and so is a run from a tree with uncommitted changes unless `--allow-dirty` (the line then says `dirty`).
-	- It needs the `sommelier` client on PATH, `SOMMELIER_URL` and `SOMMELIER_TOKEN_FILE` (see [sommelier.md](sommelier.md)). Without them it prints the line, says what is missing and exits non-zero.
+	- It needs the `sommelier` client on PATH, `SOMMELIER_URL` and `SOMMELIER_TOKEN_FILE` with a member token (next section). Without them it prints the line, says what is missing and exits non-zero.
 - `cargo xtask suite rigs [--from FILE]`: prints a Markdown table of the shared lines, read from `sommelier log --topic rigs --json` or from a file (`-`: stdin). One row per sender, chip, commit and suite version (the newest line), so members with the same chip each keep their row; one column per spot's fps.
 - `cargo xtask suite audit [--from FILE|-] [--sample N] [--seed-commit REF]`: spot-checks shared lines against your own runs. It reads them like `rigs` and keeps only lines from Macs like yours: the same chip family (M1, M2, ... from the chip name) and the same macOS major version. Pass or fail really do change with the GPU family and the OS, so other lines are counted as "not comparable here" and never checked. From the comparable lines it draws N (default 3) and compares each with your runs under `$GAME_OUT/suite` at the same commit and suite version from a clean tree. It compares pass or fail per test, not fps. A test that passed and failed in your own runs is not held against the line. Per line it prints:
 	- `reproduced here`;
@@ -65,6 +65,16 @@ The pieces:
 What this gives: the hub authenticates who sent each message, so each line is accountable to its sender, and its exact commit and suite version let anyone repeat the run. Results can be spot-checked this way, not proven.
 
 The page keeps its selection in `$GAME_OUT/suite/selection.json`. Tests added to `spots.toml` later start from their `enabled` flag. `$GAME_OUT` defaults to `~/Library/Caches/macbox-gdk/game`.
+
+### Sharing needs a member token
+
+`suite share` sends a chat message. A member who joined the hub with a key (`sommelier join`) starts at tier 0, and tier 0 may send no chat message on any topic, `rigs` included (Sommelier's `key::tier_allows`). The hub then refuses the line, and `share` says so. A key reaches tier 1, which may chat, only through standing earned on the hub, and only where the owner turned standing on. So a new member needs a token:
+1. Ask the hub's owner for a member token. It is handed over privately.
+2. Save it in a file only you can read, for example `~/.config/sommelier/token` (`chmod 600`).
+3. In `~/.zshrc`: `export SOMMELIER_URL=wss://<the hub>` and `export SOMMELIER_TOKEN_FILE=~/.config/sommelier/token`.
+4. `sommelier whoami` shows your handle. `cargo xtask suite share --dry-run` shows the line, `cargo xtask suite share` sends it.
+
+What you share is the one line above, under your handle. Everyone who can read the hub sees it, and the hub's log keeps it.
 
 ### Results
 
