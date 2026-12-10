@@ -76,13 +76,14 @@ pub enum Cmd {
     /// Print the running game's state: gameplay, idle, scripted, pause,
     /// photo-ui or photo.
     State,
-    /// Send a run's one-line summary (machine, commit, fps per spot, passes)
-    /// to the Sommelier hub, topic `rigs`.
+    /// Send a run's one-line summary (machine numbers, commit, suite
+    /// version, per-test results, fps, load numbers) to the Sommelier hub,
+    /// topic `rigs`.
     Share {
         /// The run folder (default: the newest under $GAME_OUT/suite).
         #[arg(long)]
         run: Option<PathBuf>,
-        /// Only print the line.
+        /// Print exactly the line that would be sent, and send nothing.
         #[arg(long)]
         dry_run: bool,
         /// Share a run made from a tree with uncommitted changes (the line

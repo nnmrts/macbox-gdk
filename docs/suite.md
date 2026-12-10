@@ -40,15 +40,17 @@ The pieces:
 	- "Reset noise baseline". This box is never saved and unticks itself once a run starts.
 - `cargo xtask suite list`: the spots and tests with their enabled flags and limits. It only reads the config.
 - `cargo xtask suite state`: prints the running game's state (see below).
-- `cargo xtask suite share [--run DIR] [--dry-run] [--allow-dirty]`: builds one line from a run (default: the newest folder under `$GAME_OUT/suite` with a `results.json`) and sends it to the Sommelier hub with `sommelier send CHAT "<line>" --topic rigs`. `--dry-run` only prints it. The line holds:
-	- the chip, RAM, macOS and window size;
-	- the commit: all 40 digits when the line fits in 400 characters, else 12;
+- `cargo xtask suite share [--run DIR] [--dry-run] [--allow-dirty]`: builds one line from a run (default: the newest folder under `$GAME_OUT/suite` with a `results.json`) and sends it to the Sommelier hub with `sommelier send CHAT "<line>" --topic rigs`. `--dry-run` prints exactly the line it would send, and sends nothing. The line holds only:
+	- the chip with its core counts, RAM, macOS version and build, and the window size;
+	- the commit: all 40 digits when the line fits in 600 characters (the hub's limit for a chat message), else 12;
 	- the suite version (16 digits);
 	- each spot's sanity fps;
 	- `tests`: per spot, one character per test that spot has in `spots.toml`, in its order: `p` pass, `f` fail, `e` error, `i` info, `-` not run (from the run's `spots.json`). The suite version fixes which test each position is;
+	- `values`: each of those tests' value at the same place, `-` for none;
+	- `load`: other processes' CPU (average and peak) and how many tests were contended;
 	- the passes (`info` tests are not counted).
 
-	Spots that do not fit are dropped from the end of the fps and tests lists, counted as `+N more`. A run without a commit is refused, and so is a run from a tree with uncommitted changes unless `--allow-dirty` (the line then says `dirty`).
+	The hub adds your handle. Nothing else from the run goes out: no paths, notes, errors, launch environment, Mac model or display. Spots that do not fit are dropped from the end of the values list first, then of the fps and tests lists, counted as `+N more`. A run without a commit is refused, and so is a run from a tree with uncommitted changes unless `--allow-dirty` (the line then says `dirty`).
 	- It needs the `sommelier` client on PATH, `SOMMELIER_URL` and `SOMMELIER_TOKEN_FILE` (see [sommelier.md](sommelier.md)). Without them it prints the line, says what is missing and exits non-zero.
 - `cargo xtask suite rigs [--from FILE]`: prints a Markdown table of the shared lines, read from `sommelier log --topic rigs --json` or from a file (`-`: stdin). One row per chip, commit and suite version (the newest line), one column per spot's fps.
 - `cargo xtask suite audit [--from FILE|-] [--sample N] [--seed S]`: spot-checks shared lines. It reads them like `rigs`, picks N at random (default 3; the seed is printed, and the same seed picks the same lines), and compares each with your own runs under `$GAME_OUT/suite` at the same commit and suite version from a clean tree. It compares pass or fail per test, not fps, since the hardware differs. A test that passed and failed in your own runs is not held against the line. Per line it prints:
@@ -67,6 +69,8 @@ The page keeps its selection in `$GAME_OUT/suite/selection.json`. Tests added to
 Each run gets `$GAME_OUT/suite/<YYYYMMDD-HHMMSS>/`:
 - `results.json`: the run's state (`running`, `done`, `error`, `stopped`), the baseline it used, and per spot and test: status, value, note, limits and frames. Also `machine` (chip, CPU and GPU cores, RAM, macOS version and build, main display, the game window's picture size), `commit` and `dirty`, and `suite_version` (the start of spots.toml's SHA-256).
 - `progress.log`: one timestamped line per step. This is the file to follow live.
+
+Both files write `~` for your home folder, and they never name other apps (see Machine load). They stay on your Mac unless you send them; `suite share` sends only its one line.
 - `console.log`: the run process's own output (panics, clap errors). Only runs started from the page have it.
 - `pid`: the run's process id. Only runs started from the page have it.
 - `spots.json`: the plan as chosen.
@@ -81,9 +85,9 @@ A test's status is `pass` or `fail` against its `min` / `max`. It is `info` when
 
 ### Machine load
 
-Every test records the machine's load in `load`: `before` (one sample right before the test) and `during` (a sample every 1.5 s while it runs: `avg`, `peak` and `samples`). Each holds the 1-minute load average (`load1`), CPU in percent of one core (`cpu_total`, `cpu_game` for `gdk-run.exe`, `cpu_others` with the busiest three in `top`), free memory in percent (`mem_free`, from `memory_pressure -Q`) and GPU utilisation (`gpu`, from `ioreg`'s "Device Utilization %", left out when absent). CPU is ps's `%cpu`, which macOS averages over the last minute or so. "Others" leaves out the game, Wine's helpers, the window server (the game drives it) and the suite's own processes.
+Every test records the machine's load in `load`: `before` (one sample right before the test) and `during` (a sample every 1.5 s while it runs: `avg`, `peak` and `samples`). Each holds the 1-minute load average (`load1`), CPU in percent of one core (`cpu_total`, `cpu_game` for `gdk-run.exe`, `cpu_others`, and `others_count`, how many other processes used CPU), free memory in percent (`mem_free`, from `memory_pressure -Q`) and GPU utilisation (`gpu`, from `ioreg`'s "Device Utilization %", left out when absent). CPU is ps's `%cpu`, which macOS averages over the last minute or so. "Others" leaves out the game, Wine's helpers, the window server (the game drives it) and the suite's own processes. Other processes are kept as numbers only, never by name.
 
-A test is `contended` when others used more than `MACBOX_SUITE_CONTENDED_CPU` (percent of one core, default 200) on average during it. An idle desktop with a terminal, a browser and the usual daemons already sums to about 100 %, so the default is two cores. The progress log shows `[load before 3.1 / during 4.2 (others 35%)]` after each test, with the busiest others when contended. The run's `load` sums it up (`others_avg`, `others_peak`, `load1_peak`, `mem_free_min`, `gpu_peak`, and the `contended` tests), and its last progress line and the gate's summary print that.
+A test is `contended` when others used more than `MACBOX_SUITE_CONTENDED_CPU` (percent of one core, default 200) on average during it. An idle desktop with a terminal, a browser and the usual daemons already sums to about 100 %, so the default is two cores. The progress log shows `[load before 3.1 / during 4.2 (others 35%)]` after each test, with the number of other processes when contended. The run's `load` sums it up (`others_avg`, `others_peak`, `load1_peak`, `mem_free_min`, `gpu_peak`, and the `contended` tests), and its last progress line and the gate's summary print that.
 
 ### The ratchet
 

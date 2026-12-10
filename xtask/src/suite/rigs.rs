@@ -10,12 +10,19 @@
 //!
 //! The line: `rig: CHIP (xP+yE CPU, z GPU) | N GB | macOS V (BUILD) |
 //! window WxH | commit SHA [dirty] | suite HASH | fps SPOT V, SPOT V |
-//! tests SPOT pf-i, SPOT pp | N/M pass`. SHA is the full commit when the
-//! line fits in 400 characters, else 12 digits. `tests` has one character
-//! per test of the spot in spots.toml (fixed by the suite version): `p`
-//! pass, `f` fail, `e` error, `i` info, `-` not run. Fields are told apart
-//! by their shape, not their place, so lines with fields missing or added
-//! still parse.
+//! tests SPOT pf-i, SPOT pp | values SPOT V/V/-/V, SPOT V/V | load others
+//! avg A% peak P%, C/T contended | N/M pass`. SHA is the full commit when
+//! the line fits in 600 characters (the hub's limit for CHAT), else 12
+//! digits. `tests` has one character per test of the spot in spots.toml
+//! (fixed by the suite version): `p` pass, `f` fail, `e` error, `i` info,
+//! `-` not run; `values` has each of those tests' value at the same place.
+//! Fields are told apart by their shape, not their place, so lines with
+//! fields missing or added still parse.
+//!
+//! The line is built from an allow list of fields: machine numbers, commit,
+//! suite version, per-test results and load numbers. Nothing else from
+//! results.json (paths, notes, errors, the launch environment) reaches it.
+//! The hub adds the sender's handle.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -26,8 +33,8 @@ use serde_json::{Map, Value, json};
 
 use super::game::game_out;
 
-/// The longest line `share` sends.
-pub const MAX_LINE: usize = 400;
+/// The longest line `share` sends: the hub's limit for a CHAT body.
+pub const MAX_LINE: usize = 600;
 
 const MARK: &str = "rig:";
 
@@ -130,6 +137,13 @@ fn fmt_fps(v: f64) -> String {
     if r.fract() == 0.0 { format!("{r:.0}") } else { format!("{r:.1}") }
 }
 
+/// A test value: at most 4 decimals, no trailing zeros.
+fn fmt_val(v: f64) -> String {
+    let s = format!("{:.4}", (v * 10000.0).round() / 10000.0);
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" { "0".into() } else { s.to_owned() }
+}
+
 /// The chip with its core counts: `Apple M4 Pro (10P+4E CPU, 20 GPU)`.
 fn chip(m: &Value) -> String {
     let name = m["chip"].as_str().unwrap_or("unknown chip");
@@ -180,25 +194,40 @@ fn plan_tests(plan: &Value) -> Vec<(String, Vec<String>)> {
 /// Per spot, each test's status.
 pub type Statuses = Vec<(String, Vec<(String, char)>)>;
 
-/// A run's per-test statuses. With the run's plan (spots.json), each spot
-/// lists every test spots.toml has for it, `-` for those not run, so the
-/// position of a test is fixed by the suite version. Spots with no test run
-/// are left out. Without a plan, only the tests in results.json, in their
-/// order.
-pub fn statuses(r: &Value, plan: Option<&Value>) -> Statuses {
+/// Per spot, each test's id, status and value.
+type Results = Vec<(String, Vec<(String, char, Option<f64>)>)>;
+
+/// A test's status and value (none when it errored or was not run).
+fn result_of(t: Option<&Value>) -> (char, Option<f64>) {
+    match t {
+        Some(t) => {
+            let c = status_char(&t["status"]);
+            (c, t["value"].as_f64().filter(|_| c != 'e' && c != '-'))
+        }
+        None => ('-', None),
+    }
+}
+
+/// A run's per-test statuses and values. With the run's plan (spots.json),
+/// each spot lists every test spots.toml has for it, `-` for those not
+/// run, so the position of a test is fixed by the suite version. Spots with
+/// no test run are left out. Without a plan, only the tests in
+/// results.json, in their order.
+fn results(r: &Value, plan: Option<&Value>) -> Results {
     let spots = r["spots"].as_array().map(Vec::as_slice).unwrap_or_default();
     let tests_of = |sid: &str| spots.iter().find(|s| s["id"] == sid).and_then(|s| s["tests"].as_array()).map(Vec::as_slice).unwrap_or_default();
-    let mut out: Statuses = Vec::new();
+    let ran = |row: &[(String, char, Option<f64>)]| row.iter().any(|(_, c, _)| *c != '-');
+    let mut out: Results = Vec::new();
     for (sid, ids) in plan.map(plan_tests).unwrap_or_default() {
         let done = tests_of(&sid);
-        let row: Vec<(String, char)> = ids
+        let row: Vec<(String, char, Option<f64>)> = ids
             .into_iter()
             .map(|id| {
-                let c = done.iter().find(|t| t["id"] == id.as_str()).map_or('-', |t| status_char(&t["status"]));
-                (id, c)
+                let (c, v) = result_of(done.iter().find(|t| t["id"] == id.as_str()));
+                (id, c, v)
             })
             .collect();
-        if row.iter().any(|(_, c)| *c != '-') {
+        if ran(&row) {
             out.push((sid, row));
         }
     }
@@ -207,13 +236,33 @@ pub fn statuses(r: &Value, plan: Option<&Value>) -> Statuses {
         if out.iter().any(|(id, _)| id == sid) {
             continue;
         }
-        let row: Vec<(String, char)> =
-            tests_of(sid).iter().map(|t| (t["id"].as_str().unwrap_or("?").to_owned(), status_char(&t["status"]))).collect();
-        if row.iter().any(|(_, c)| *c != '-') {
+        let row: Vec<(String, char, Option<f64>)> = tests_of(sid)
+            .iter()
+            .map(|t| {
+                let (c, v) = result_of(Some(t));
+                (t["id"].as_str().unwrap_or("?").to_owned(), c, v)
+            })
+            .collect();
+        if ran(&row) {
             out.push((sid.to_owned(), row));
         }
     }
     out
+}
+
+/// A run's per-test statuses (see `results`).
+pub fn statuses(r: &Value, plan: Option<&Value>) -> Statuses {
+    results(r, plan).into_iter().map(|(s, row)| (s, row.into_iter().map(|(id, c, _)| (id, c)).collect())).collect()
+}
+
+/// The run's load numbers: other processes' CPU (average and peak, percent
+/// of one core) and how many tests were contended. None without a load.
+fn load_field(r: &Value) -> Option<String> {
+    let l = &r["load"];
+    let tests = l["tests"].as_u64().filter(|n| *n > 0)?;
+    let f = |v: &Value| v.as_f64().map_or("?".into(), fmt_fps);
+    let contended = l["contended"].as_array().map_or(0, Vec::len);
+    Some(format!("load others avg {}% peak {}%, {contended}/{tests} contended", f(&l["others_avg"]), f(&l["others_peak"])))
 }
 
 /// The one-line summary of a run's results.json, with its plan
@@ -242,8 +291,13 @@ pub fn line(r: &Value, plan: Option<&Value>) -> Result<String> {
     if let Some(v) = r["suite_version"].as_str() {
         head.push(format!("suite {}", clean(v)));
     }
-    let tests: Vec<String> =
-        statuses(r, plan).iter().map(|(s, row)| format!("{} {}", clean(s), row.iter().map(|(_, c)| c).collect::<String>())).collect();
+    let res = results(r, plan);
+    let tests: Vec<String> = res.iter().map(|(s, row)| format!("{} {}", clean(s), row.iter().map(|(_, c, _)| c).collect::<String>())).collect();
+    let values: Vec<String> = res
+        .iter()
+        .map(|(s, row)| format!("{} {}", clean(s), row.iter().map(|(_, _, v)| v.map_or("-".into(), fmt_val)).collect::<Vec<_>>().join("/")))
+        .collect();
+    let load = load_field(r);
     // Per spot with a sanity test: its fps, `-` when it has none.
     let mut fps = Vec::new();
     let (mut pass, mut total) = (0, 0);
@@ -273,29 +327,39 @@ pub fn line(r: &Value, plan: Option<&Value>) -> Result<String> {
         }
         f.trim_start().to_owned()
     };
-    let build = |sha_len: usize, keep_fps: usize, keep_tests: usize| {
+    let build = |sha_len: usize, keep_fps: usize, keep_tests: usize, keep_values: usize| {
         let mut parts = head.clone();
         parts.insert(commit_at, format!("commit {}{dirty}", sha.chars().take(sha_len).collect::<String>()));
-        for (name, items, keep) in [("fps", &fps, keep_fps), ("tests", &tests, keep_tests)] {
+        for (name, items, keep) in [("fps", &fps, keep_fps), ("tests", &tests, keep_tests), ("values", &values, keep_values)] {
             let f = list(items, keep);
             if !f.is_empty() {
                 parts.push(format!("{name} {f}"));
             }
         }
+        if let Some(l) = &load {
+            parts.push(l.clone());
+        }
         parts.push(tail.clone());
         parts.join(" | ")
     };
     let too_long = |s: &str| s.chars().count() > MAX_LINE;
-    // The full commit when it fits, else 12 digits; then spots from the end
-    // of the longer list go, counted as `+N more`.
-    let (mut kf, mut kt) = (fps.len(), tests.len());
-    let mut out = build(40, kf, kt);
+    // The full commit when it fits, else 12 digits; then spots go from the
+    // end of the values list, then from the longer of fps and tests, counted
+    // as `+N more`.
+    let (mut kf, mut kt, mut kv) = (fps.len(), tests.len(), values.len());
+    let mut out = build(40, kf, kt, kv);
     if too_long(&out) {
-        out = build(12, kf, kt);
+        out = build(12, kf, kt, kv);
     }
-    while too_long(&out) && kf + kt > 0 {
-        if kf >= kt { kf -= 1 } else { kt -= 1 }
-        out = build(12, kf, kt);
+    while too_long(&out) && kf + kt + kv > 0 {
+        if kv > 0 {
+            kv -= 1;
+        } else if kf >= kt {
+            kf -= 1;
+        } else {
+            kt -= 1;
+        }
+        out = build(12, kf, kt, kv);
     }
     Ok(out)
 }
@@ -315,6 +379,10 @@ pub struct Entry {
     pub tests: Vec<(String, String)>,
     /// Spots left out of `tests` for length.
     pub tests_more: usize,
+    /// Per spot, its tests' values as sent (`V/V/-`).
+    pub values: Vec<(String, String)>,
+    /// The load field as sent, without `load `.
+    pub load: Option<String>,
     pub pass: Option<(u64, u64)>,
     pub from: Option<String>,
     pub id: Option<u64>,
@@ -356,6 +424,15 @@ pub fn parse_line(s: &str) -> Option<Entry> {
                     e.tests.push((spot.trim().to_owned(), chars.to_owned()));
                 }
             }
+        } else if let Some(v) = f.strip_prefix("values ") {
+            for item in v.split(',').map(str::trim).filter(|i| !i.is_empty() && !i.starts_with('+')) {
+                let item = item.split(" +").next().unwrap_or(item);
+                if let Some((spot, vals)) = item.rsplit_once(char::is_whitespace) {
+                    e.values.push((spot.trim().to_owned(), vals.to_owned()));
+                }
+            }
+        } else if let Some(v) = f.strip_prefix("load ") {
+            e.load = Some(v.trim().to_owned());
         } else if let Some(v) = f.strip_prefix("suite ") {
             e.suite = Some(v.trim().to_owned());
         } else if let Some(v) = f.strip_prefix("fps ") {
@@ -837,9 +914,50 @@ mod tests {
         let l = line(&run(), None).unwrap();
         assert_eq!(
             l,
-            "rig: Apple M9 Test (8P+4E CPU, 30 GPU) | 36 GB | macOS 99.1 (99A123) | window 1280x720 | commit 0123456789abcdef0123456789abcdef01234567 dirty | suite 0123456789abcdef | fps alpha 31.3, beta -, gamma 12 | tests alpha pf, beta ei, gamma f, delta p | 2/5 pass"
+            "rig: Apple M9 Test (8P+4E CPU, 30 GPU) | 36 GB | macOS 99.1 (99A123) | window 1280x720 | commit 0123456789abcdef0123456789abcdef01234567 dirty | suite 0123456789abcdef | fps alpha 31.3, beta -, gamma 12 | tests alpha pf, beta ei, gamma f, delta p | values alpha 31.25/4, beta -/3, gamma 12, delta 0 | 2/5 pass"
         );
         assert!(l.len() <= MAX_LINE);
+    }
+
+    /// Only allowed fields reach the shared line: no path, user name,
+    /// process name, note, error or launch environment, also from runs
+    /// written before load kept numbers only.
+    #[test]
+    fn shared_line_holds_no_paths_or_process_names() {
+        let mut r = run();
+        r["run_dir"] = json!("/Users/someone/Library/Caches/macbox-gdk/game/runs/1");
+        r["env"] = json!("WINEPREFIX=/Users/someone/pfx MACBOX_X=1");
+        r["error"] = json!("could not read /Users/someone/secret.txt");
+        r["machine"]["model"] = json!("Mac99,1");
+        r["machine"]["display"] = json!("Studio Display 5K");
+        let old_load = json!({
+            "before": {"cpu_others": 10.0, "top": [["Private Chat App", 50.0]]},
+            "during": {"avg": {"cpu_others": 30.0, "top": [["Private Chat App", 30.0], ["Other Game", 9.0]]}, "peak": {"cpu_others": 70.0}},
+            "contended": false,
+        });
+        for s in r["spots"].as_array_mut().unwrap() {
+            for t in s["tests"].as_array_mut().unwrap() {
+                t["note"] = json!("frame at /Users/someone/x.png, Private Chat App busy");
+                t["frames"] = json!(["alpha/sanity/frame.png"]);
+                t["load"] = old_load.clone();
+            }
+        }
+        r["load"] = json!({"tests": 6, "contended": ["alpha:flick"], "others_avg": 30.04, "others_peak": 70.0, "top": ["Private Chat App"]});
+        let l = line(&r, Some(&plan())).unwrap();
+        for bad in ["Users", "someone", "secret", "Private", "Chat", "Other Game", "WINEPREFIX", "Mac99", "Studio", ".png", "~"] {
+            assert!(!l.contains(bad), "{bad} in {l}");
+        }
+        assert!(l.contains(" | load others avg 30% peak 70%, 1/6 contended | "), "{l}");
+        // Every field is one of the allowed ones.
+        let fields: Vec<&str> = l.split(" | ").collect();
+        assert!(fields[0].starts_with("rig: Apple M9 Test"));
+        for f in &fields[1..] {
+            let word = f.split_whitespace().next().unwrap_or("");
+            let known = ["macOS", "window", "commit", "suite", "fps", "tests", "values", "load"].contains(&word)
+                || f.ends_with(" GB")
+                || f.ends_with(" pass");
+            assert!(known, "unexpected field {f:?} in {l}");
+        }
     }
 
     /// The plan has every test of each chosen spot, enabled or not.
@@ -863,7 +981,7 @@ mod tests {
         assert_eq!(row("unrun"), None);
         assert_eq!(st[0].1[2], ("flick".to_owned(), 'f'));
         let l = line(&run(), Some(&plan())).unwrap();
-        assert!(l.contains(" | tests alpha p-f, beta ei, gamma f, delta p- | "), "{l}");
+        assert!(l.contains(" | tests alpha p-f, beta ei, gamma f, delta p- | values alpha 31.25/-/4, beta -/3, gamma 12, delta 0/- | "), "{l}");
     }
 
     #[test]
@@ -924,6 +1042,7 @@ mod tests {
         let t = |s: &str, c: &str| (s.to_owned(), c.to_owned());
         assert_eq!(e.tests, vec![t("alpha", "pf"), t("beta", "ei"), t("gamma", "f"), t("delta", "p")]);
         assert_eq!(e.tests_more, 0);
+        assert_eq!(e.values, vec![t("alpha", "31.25/4"), t("beta", "-/3"), t("gamma", "12"), t("delta", "0")]);
         assert_eq!(e.pass, Some((2, 5)));
     }
 

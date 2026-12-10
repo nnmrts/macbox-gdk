@@ -1,6 +1,7 @@
 //! One suite run: the chosen spots and tests in the running game (or a fresh
 //! one), results in `$GAME_OUT/suite/<time>/` (results.json, progress.log,
-//! frames per spot and test).
+//! frames per spot and test). Both files write `~` for the home folder, so
+//! they hold no user name.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -37,6 +38,27 @@ struct Run {
     contended_cpu: f64,
 }
 
+/// `s` with `~` for the home folder `home`.
+pub fn tilde_with(s: &str, home: &str) -> String {
+    let home = home.trim_end_matches('/');
+    if home.is_empty() { s.to_owned() } else { s.replace(home, "~") }
+}
+
+/// `s` with `~` for `$HOME`.
+pub fn tilde(s: &str) -> String {
+    tilde_with(s, &std::env::var("HOME").unwrap_or_default())
+}
+
+/// Every string in `v` with `~` for `home`.
+pub fn tilde_all(v: &mut Value, home: &str) {
+    match v {
+        Value::String(s) => *s = tilde_with(s, home),
+        Value::Array(a) => a.iter_mut().for_each(|x| tilde_all(x, home)),
+        Value::Object(o) => o.values_mut().for_each(|x| tilde_all(x, home)),
+        _ => {}
+    }
+}
+
 fn now() -> String {
     let o = std::process::Command::new("date").arg("+%H:%M:%S").output();
     o.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned()).unwrap_or_default()
@@ -69,14 +91,16 @@ fn mean_luma(files: &[PathBuf], region: [f64; 4]) -> Result<f64> {
 
 impl Run {
     fn say(&mut self, msg: impl AsRef<str>) {
-        let line = format!("{} {}", now(), msg.as_ref());
+        let line = tilde(&format!("{} {}", now(), msg.as_ref()));
         println!("{line}");
         let _ = writeln!(self.log, "{line}");
     }
 
     fn save(&self) {
         let tmp = self.out.join("results.json.tmp");
-        if std::fs::write(&tmp, serde_json::to_vec_pretty(&self.results).unwrap_or_default()).is_ok() {
+        let mut r = self.results.clone();
+        tilde_all(&mut r, &std::env::var("HOME").unwrap_or_default());
+        if std::fs::write(&tmp, serde_json::to_vec_pretty(&r).unwrap_or_default()).is_ok() {
             let _ = std::fs::rename(&tmp, self.out.join("results.json"));
         }
     }
@@ -563,4 +587,21 @@ pub fn run(root: &Path, cfg: Config, o: Options) -> Result<()> {
     }
     run.say("end");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_becomes_tilde() {
+        let home = "/Users/someone";
+        assert_eq!(tilde_with("/Users/someone/Library/Caches/x", home), "~/Library/Caches/x");
+        assert_eq!(tilde_with("/Users/someone/Library", "/Users/someone/"), "~/Library");
+        assert_eq!(tilde_with("/tmp/x", home), "/tmp/x");
+        assert_eq!(tilde_with("/tmp/x", ""), "/tmp/x");
+        let mut r = json!({"run_dir": "/Users/someone/run", "spots": [{"tests": [{"note": "read /Users/someone/a.png"}]}], "n": 3});
+        tilde_all(&mut r, home);
+        assert_eq!(r, json!({"run_dir": "~/run", "spots": [{"tests": [{"note": "read ~/a.png"}]}], "n": 3}));
+    }
 }

@@ -4,8 +4,11 @@
 //! on average during it than `MACBOX_SUITE_CONTENDED_CPU` (percent of one
 //! core, default 200). "Other" leaves out the game, Wine's helpers, the
 //! window server (the game drives it) and the suite's own processes.
+//!
+//! Other processes are kept as numbers only (how many used CPU, and their
+//! total), never by name: results.json and the progress log must not say
+//! what else runs on the Mac.
 
-use std::collections::BTreeMap;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,8 +35,8 @@ pub struct Sample {
     pub cpu_total: f64,
     pub cpu_game: f64,
     pub cpu_others: f64,
-    /// Other processes by CPU, the busiest first (at most 3).
-    pub top: Vec<(String, f64)>,
+    /// How many other processes used CPU.
+    pub others_count: f64,
     /// System-wide free memory, percent.
     pub mem_free: Option<f64>,
     /// GPU device utilisation, percent.
@@ -105,7 +108,6 @@ pub fn parse_ps(s: &str, own: u32) -> Sample {
         }
     }
     let mut x = Sample::default();
-    let mut others: BTreeMap<String, f64> = BTreeMap::new();
     for &(pid, _, cpu, comm) in &rows {
         x.cpu_total += cpu;
         let name = comm.rsplit('/').next().unwrap_or(comm);
@@ -114,18 +116,12 @@ pub fn parse_ps(s: &str, own: u32) -> Sample {
             x.cpu_game += cpu;
         } else if !excluded {
             x.cpu_others += cpu;
-            *others.entry(name.to_owned()).or_default() += cpu;
+            if cpu > 0.0 {
+                x.others_count += 1.0;
+            }
         }
     }
-    x.top = top3(others);
     x
-}
-
-fn top3(m: BTreeMap<String, f64>) -> Vec<(String, f64)> {
-    let mut v: Vec<(String, f64)> = m.into_iter().collect();
-    v.sort_by(|a, b| b.1.total_cmp(&a.1));
-    v.truncate(3);
-    v
 }
 
 pub fn sample(own: u32) -> Sample {
@@ -141,28 +137,21 @@ fn mean(v: impl Iterator<Item = f64>) -> Option<f64> {
     (n > 0).then(|| s / n as f64)
 }
 
-/// The samples' average (top: each name's average over all samples).
+/// The samples' average.
 pub fn average(s: &[Sample]) -> Sample {
-    let n = s.len().max(1) as f64;
-    let mut names: BTreeMap<String, f64> = BTreeMap::new();
-    for x in s {
-        for (k, v) in &x.top {
-            *names.entry(k.clone()).or_default() += v / n;
-        }
-    }
     Sample {
         load1: mean(s.iter().filter_map(|x| x.load1)),
         cpu_total: mean(s.iter().map(|x| x.cpu_total)).unwrap_or(0.0),
         cpu_game: mean(s.iter().map(|x| x.cpu_game)).unwrap_or(0.0),
         cpu_others: mean(s.iter().map(|x| x.cpu_others)).unwrap_or(0.0),
-        top: top3(names),
+        others_count: mean(s.iter().map(|x| x.others_count)).unwrap_or(0.0),
         mem_free: mean(s.iter().filter_map(|x| x.mem_free)),
         gpu: mean(s.iter().filter_map(|x| x.gpu)),
     }
 }
 
 /// The worst of each field: the highest load and CPU, the least free
-/// memory; top from the sample where others used the most.
+/// memory; the count from the sample where others used the most.
 pub fn peak(s: &[Sample]) -> Sample {
     let max = |f: &dyn Fn(&Sample) -> Option<f64>| s.iter().filter_map(f).reduce(f64::max);
     Sample {
@@ -170,7 +159,7 @@ pub fn peak(s: &[Sample]) -> Sample {
         cpu_total: max(&|x| Some(x.cpu_total)).unwrap_or(0.0),
         cpu_game: max(&|x| Some(x.cpu_game)).unwrap_or(0.0),
         cpu_others: max(&|x| Some(x.cpu_others)).unwrap_or(0.0),
-        top: s.iter().max_by(|a, b| a.cpu_others.total_cmp(&b.cpu_others)).map(|x| x.top.clone()).unwrap_or_default(),
+        others_count: s.iter().max_by(|a, b| a.cpu_others.total_cmp(&b.cpu_others)).map_or(0.0, |x| x.others_count),
         mem_free: s.iter().filter_map(|x| x.mem_free).reduce(f64::min),
         gpu: max(&|x| x.gpu),
     }
@@ -189,7 +178,7 @@ pub fn to_json(x: &Sample) -> Value {
     json!({
         "load1": x.load1.map(r1), "cpu_total": r1(x.cpu_total), "cpu_game": r1(x.cpu_game),
         "cpu_others": r1(x.cpu_others),
-        "top": x.top.iter().map(|(k, v)| json!([k, r1(*v)])).collect::<Vec<_>>(),
+        "others_count": r1(x.others_count),
         "mem_free": x.mem_free.map(r1), "gpu": x.gpu.map(r1),
     })
 }
@@ -210,8 +199,7 @@ pub fn short(load: &Value) -> String {
     let avg = &load["during"]["avg"];
     let mut s = format!("load before {} / during {} (others {}%", f(&load["before"]["load1"]), f(&avg["load1"]), f(&avg["cpu_others"]));
     if load["contended"] == true {
-        let top: Vec<String> = avg["top"].as_array().into_iter().flatten().map(|t| format!("{} {}%", t[0].as_str().unwrap_or("?"), f(&t[1]))).collect();
-        s.push_str(&format!(", CONTENDED: {}", top.join(", ")));
+        s.push_str(&format!(", CONTENDED: {} other processes", f(&avg["others_count"])));
     }
     s.push(')');
     s
@@ -328,8 +316,10 @@ mod tests {
         let x = parse_ps(ps, 201);
         assert_eq!(x.cpu_game, 325.1);
         assert_eq!(x.cpu_others, 1.5 + 5.0 + 80.0 + 2.0);
-        assert_eq!(x.top[0], ("Some Browser".to_owned(), 80.0));
-        assert_eq!(x.top.len(), 3);
+        assert_eq!(x.others_count, 5.0);
+        // Numbers only: no process name reaches the record.
+        let r = to_json(&x).to_string();
+        assert!(!r.contains("Browser") && !r.contains("launchd") && !r.contains("cargo"), "{r}");
         assert!((x.cpu_total - 587.6).abs() < 1e-9);
     }
 
