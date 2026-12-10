@@ -23,7 +23,7 @@
 // Left out from larp's file: its element clamp (min 134217727); our translation has none, and a typed read
 // or write past the view gives 0 or is dropped on the host.
 //
-// Build (larp's flags, apps/larp/build.rs): from /Users/nnmrts/projects/macbox-gdk-work/larp-shaders,
+// Build (larp's flags, apps/larp/build.rs): from a working folder with this file in src/,
 //   /usr/local/bin/dxc-3.7 -nologo -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect \
 //     -Fo replacements/a1bf269d5b19f025.compute.dxil src/a1bf269d5b19f025.compute.hlsl
 
