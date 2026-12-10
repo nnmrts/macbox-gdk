@@ -510,9 +510,10 @@ fn short_commit(e: &Entry) -> Option<String> {
     Some(if e.dirty { format!("{c} dirty") } else { c })
 }
 
-/// The Markdown table: the newest entry per chip, commit and suite version
-/// (by message id where there is one, else the later line), one column per
-/// spot's fps.
+/// The Markdown table: the newest entry per chip, commit, suite version
+/// and sender (by message id where there is one, else the later line), so
+/// members with the same chip each keep their row; one column per spot's
+/// fps.
 pub fn table(entries: &[Entry]) -> String {
     let mut order: Vec<(usize, &Entry)> = entries.iter().enumerate().collect();
     // Newest last: by id where both have one, else by position.
@@ -520,9 +521,10 @@ pub fn table(entries: &[Entry]) -> String {
         (Some(x), Some(y)) => x.cmp(&y),
         _ => a.0.cmp(&b.0),
     });
-    let mut newest: BTreeMap<(String, String, String), &Entry> = BTreeMap::new();
+    let mut newest: BTreeMap<(String, String, String, String), &Entry> = BTreeMap::new();
     for (_, e) in order {
-        newest.insert((e.chip.clone(), short_commit(e).unwrap_or_default(), e.suite.clone().unwrap_or_default()), e);
+        let key = (e.chip.clone(), short_commit(e).unwrap_or_default(), e.suite.clone().unwrap_or_default(), e.from.clone().unwrap_or_default());
+        newest.insert(key, e);
     }
     let mut spots: Vec<String> = Vec::new();
     for e in newest.values() {
@@ -1136,9 +1138,10 @@ mod tests {
     }
 
     #[test]
-    fn table_keeps_the_newest_per_chip_and_commit() {
+    fn table_keeps_the_newest_per_sender_chip_and_commit() {
         let es = parse_input(
             &[
+                r#"{"id": 5, "from": "b", "body": "rig: Apple M7 | 16 GB | commit aaaaaaaaaaaa | suite 1111 | fps a 21 | 0/1 pass"}"#,
                 r#"{"id": 9, "from": "b", "body": "rig: Apple M7 | 16 GB | commit aaaaaaaaaaaaaaaa | suite 1111 | fps a 25 | 1/1 pass"}"#,
                 r#"{"id": 7, "from": "a", "body": "rig: Apple M7 | 16 GB | commit aaaaaaaaaaaa | suite 1111 | fps a 20 | 0/1 pass"}"#,
                 r#"{"id": 8, "from": "d", "body": "rig: Apple M7 | 16 GB | commit aaaaaaaaaaaa | suite 2222 | fps a 22 | 1/1 pass"}"#,
@@ -1151,11 +1154,14 @@ mod tests {
         let lines: Vec<&str> = t.lines().collect();
         assert_eq!(lines[0], "| Chip | RAM | macOS | Window | Commit | Suite | a fps | b fps | Pass | From |");
         assert_eq!(lines[1], "|---|---|---|---|---|---|---|---|---|---|");
-        assert_eq!(lines[2], "| Apple M7 | 16 GB | - | - | aaaaaaaaaaaa | 1111 | 25 | - | 1/1 | b |");
-        assert_eq!(lines[3], "| Apple M7 | 16 GB | - | - | aaaaaaaaaaaa | 2222 | 22 | - | 1/1 | d |");
-        assert_eq!(lines[4], "| Apple M7 | 16 GB | - | - | aaaaaaaaaaaa dirty | 1111 | 99 | - | 1/1 | e |");
-        assert_eq!(lines[5], "| Apple M8 | 24 GB | - | - | bbbbbbb | 1111 | 40 | 35.5 | 2/2 | c |");
-        assert_eq!(lines.len(), 6);
+        // a and b share chip, commit and suite: both keep a row; b's older
+        // line (id 5) gives way to its newer one.
+        assert_eq!(lines[2], "| Apple M7 | 16 GB | - | - | aaaaaaaaaaaa | 1111 | 20 | - | 0/1 | a |");
+        assert_eq!(lines[3], "| Apple M7 | 16 GB | - | - | aaaaaaaaaaaa | 1111 | 25 | - | 1/1 | b |");
+        assert_eq!(lines[4], "| Apple M7 | 16 GB | - | - | aaaaaaaaaaaa | 2222 | 22 | - | 1/1 | d |");
+        assert_eq!(lines[5], "| Apple M7 | 16 GB | - | - | aaaaaaaaaaaa dirty | 1111 | 99 | - | 1/1 | e |");
+        assert_eq!(lines[6], "| Apple M8 | 24 GB | - | - | bbbbbbb | 1111 | 40 | 35.5 | 2/2 | c |");
+        assert_eq!(lines.len(), 7);
     }
 
     #[test]
