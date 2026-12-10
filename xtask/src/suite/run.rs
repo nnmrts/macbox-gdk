@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::checks::{self, Img};
 use super::config::{Config, Spot, Test};
-use super::game::Game;
+use super::game::{self, Game};
 
 pub struct Options {
     pub spots: Option<Vec<String>>,
@@ -417,8 +417,13 @@ pub fn run(root: &Path, cfg: Config, o: Options) -> Result<()> {
     run.save();
     let res: Result<()> = (|| {
         if o.launch {
+            let mut env = o.env.clone();
+            if let Some(exe) = game::launch_exe(root, &o.env)? {
+                run.say("game: the title ./macbox.sh remembered");
+                env.push(format!("MACBOX_EXE={exe}"));
+            }
             run.say(format!("launch {}", o.env.join(" ")));
-            let l = run.game.script("launch.sh", &o.env)?;
+            let l = run.game.script("launch.sh", &env)?;
             run.say(format!("  {}", l.lines().last().unwrap_or("")));
             let w = run.game.script("world.sh", &["900".into()])?;
             run.say(format!("  {}", w.lines().last().unwrap_or("")));

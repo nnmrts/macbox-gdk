@@ -1,5 +1,15 @@
 # The game test suite
 
+## Before your first run
+
+- The suite needs to know the title's executable. It reads `MACBOX_EXE` from the environment or from `.env` at the repo root (`MACBOX_EXE=/path/to/title.exe`). Without either, it uses the title `./macbox.sh` last started.
+- Give your terminal app the Screen Recording permission (System Settings, Privacy & Security). Without it, the burst tests capture the desktop or black frames.
+- A run takes over the Mac: the full suite takes about 25 minutes. Keep the game window uncovered and don't use the Mac meanwhile.
+- `--launch` makes a diagnostics build first, so the first run starts with a rebuild.
+- Results go to `~/Library/Caches/macbox-gdk/game/suite/<time>/`. `cargo xtask suite ui` shows them on http://localhost:8765/.
+
+## How it works
+
 The suite drives the running game to fixed spots and measures known rendering bugs there. It runs on macOS against a diagnostics build, since the trainer and the in-game capture exist only with the `diagnostics` feature, which `tools/macos/game/launch.sh` turns on.
 
 The pieces:

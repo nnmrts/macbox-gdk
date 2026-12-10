@@ -28,6 +28,49 @@ fn secs(s: f64) {
     sleep(Duration::from_secs_f64(s));
 }
 
+/// The title a fresh launch should start, when `run.sh` would not find one
+/// on its own: `MACBOX_EXE` from `--env`, the environment or the repo-root
+/// `.env` wins (`None`: nothing to add); otherwise the title `./macbox.sh`
+/// remembered. An error when there is none.
+pub fn launch_exe(root: &Path, passed: &[String]) -> Result<Option<String>> {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    pick_exe(
+        passed,
+        std::env::var("MACBOX_EXE").ok().as_deref(),
+        std::fs::read_to_string(root.join(".env")).ok().as_deref(),
+        std::fs::read_to_string(home.join(".config/macbox-gdk/last-title.txt")).ok().as_deref(),
+        |p| Path::new(p).is_file(),
+    )
+}
+
+fn pick_exe(
+    passed: &[String],
+    env: Option<&str>,
+    dotenv: Option<&str>,
+    last_title: Option<&str>,
+    exists: impl Fn(&str) -> bool,
+) -> Result<Option<String>> {
+    let set = |v: &str| !v.trim().is_empty();
+    if passed.iter().any(|a| a.strip_prefix("MACBOX_EXE=").is_some_and(set)) || env.is_some_and(set) {
+        return Ok(None);
+    }
+    // run.sh's reading of .env: `[export ]KEY=value`, value maybe quoted.
+    let from_dotenv = dotenv.unwrap_or_default().lines().any(|l| {
+        let l = l.trim();
+        let l = l.strip_prefix("export ").unwrap_or(l);
+        l.split_once('=').is_some_and(|(k, v)| k.trim() == "MACBOX_EXE" && set(v.trim_matches(['"', '\''])))
+    });
+    if from_dotenv {
+        return Ok(None);
+    }
+    match last_title.map(str::trim) {
+        Some(p) if !p.is_empty() && exists(p) => Ok(Some(p.to_owned())),
+        _ => bail!(
+            "no game set: set MACBOX_EXE=/path/to/the/title.exe in the environment or in .env at the repo root, or start the title once with ./macbox.sh"
+        ),
+    }
+}
+
 impl Game {
     pub fn new(root: &Path) -> Game {
         Game { dir: root.join("tools/macos/game"), out: game_out() }
@@ -444,4 +487,36 @@ pub fn strip_ansi(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_exe;
+
+    const LAST: Option<&str> = Some("/games/title.exe\n");
+
+    #[test]
+    fn a_set_macbox_exe_needs_nothing_added() {
+        let yes = |_: &str| true;
+        assert_eq!(pick_exe(&["MACBOX_EXE=/x.exe".into()], None, None, LAST, yes).unwrap(), None);
+        assert_eq!(pick_exe(&[], Some("/x.exe"), None, LAST, yes).unwrap(), None);
+        assert_eq!(pick_exe(&[], None, Some("# c\nexport MACBOX_EXE=\"/x.exe\"\n"), LAST, yes).unwrap(), None);
+    }
+
+    #[test]
+    fn falls_back_to_the_title_macbox_sh_remembered() {
+        let yes = |_: &str| true;
+        let want = Some("/games/title.exe".to_owned());
+        assert_eq!(pick_exe(&[], None, None, LAST, yes).unwrap(), want);
+        // Empty values do not count as set.
+        assert_eq!(pick_exe(&["MACBOX_EXE=".into()], Some(" "), Some("MACBOX_EXE=''\nOTHER=1"), LAST, yes).unwrap(), want);
+    }
+
+    #[test]
+    fn no_game_is_a_clear_error() {
+        let err = pick_exe(&[], None, None, None, |_| true).unwrap_err().to_string();
+        assert!(err.starts_with("no game set: set MACBOX_EXE="), "{err}");
+        // A remembered title that is gone does not count.
+        assert!(pick_exe(&[], None, None, LAST, |_| false).is_err());
+    }
 }
