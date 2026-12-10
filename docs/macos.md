@@ -37,161 +37,159 @@ sh tools/macos/metal-bridge.sh target/metal tools/macos/gnullvm-cc.sh
 
 This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-windows/macbox_metal.dll`. If you invoke `gdk-run.exe` directly under Wine without `tools/macos/run.sh`, set `MACBOX_GPU=metal`, `WINEDLLPATH=/path/to/target/metal`, `MACBOX_METAL_DLL=Z:\path\to\target\metal\x86_64-windows\macbox_metal.dll`, and `MACBOX_MSC_LIB=/path/to/libmetalirconverter.dylib`.
 
-## Key Environment Variables
+## Environment variables
 
-| Variable | Effect |
-|---|---|
-| `MACBOX_GPU=metal` | Use the native Metal backend (`tools/macos/run.sh` default; set `d3d12` for D3DMetal) |
-| `MACBOX_BCPACK_TABLES=<file>` | Optional override path for BCPack constant tables (defaults to bundled format tables) |
-| `MACBOX_CACHE_DIR=<dir>` | Override shader/pipeline cache directory (must be outside this repository) |
-| `MACBOX_SKIP_PIPELINES=<hash,...>` | Leave out pipelines that use these shaders (16-digit hashes), e.g. to drop an effect that renders wrongly. A workaround, not a fix |
-| `MACBOX_SHADER_REPLACE=<dir>` | Hand-written shaders for some title programs instead of their translation. By default the built-in set, `crates/gdk-gpu/shaders/replace/<hash>.<stage>.hlsl`, compiled at build time with the helper DXC (`run.sh` builds it from D3DMetal's `libdxcompiler.dylib`; without it the build has no built-in set). With a folder: its `<hash>.<stage>.dxil` files instead (16-digit hash as in `shader translated` lines, stage `compute`, `pixel`, `vertex` or `mesh`), DXIL containers without a root signature. Bindings must be a subset of the translation's (same user data, heap indices and root views). `0` turns replacements off. Logs `shader replaced` per program |
-| `MACBOX_NAME_MISSED=1` | Metal: a 64 KiB page of title memory that shaders reach through computed addresses (BVH walks, pointers) while no view names it, but a wrap holds, is named from then on, that page alone. Without it such reads give 0, which can make ray-traced lighting skip geometry and flicker from launch to launch. Logs `MACBOX_NAME_MISSED: named a page shaders missed`. The diagnostics trainer's `misses [reset]` lists missed pages either way. Off when unset |
-| `MACBOX_DATA_DIR=<dir>` | Override persistent save-data directory (must be outside this repository) |
-| `MACBOX_FAULT_TRACKING=0\|1` | Write-watch page tracking (`tools/macos/run.sh` defaults to `1` on macOS 27+ and `0` on macOS 26.x, where Rosetta cannot resume cross-page 32-byte AVX stores) |
-| `MACBOX_NMT_PAGES=<rules>` | Fewer guarded pages via staged copy tracking: `count`, `copies`, `views`, `heaps` (picture risk), or `1` = `count,copies,views`. `tools/macos/run.sh` defaults to `1` with fault tracking on (macOS 27+) and the Metal backend; `0`/`off` guards everything as before |
-| `MACBOX_FIDELITYFX_SPATIAL=0` | Disable the native MetalFX stand-in and run the title's own FidelityFX binaries (`DeserializeComputePipelineStateX` currently returns `E_NOTIMPL`; use `MACBOX_FIDELITYFX_METALFX` to choose the upscaler mode) |
-| `MACBOX_FIDELITYFX_METALFX=temporal\|spatial\|bilinear` | Select the MetalFX upscaler backend (`temporal` default: `MTLFXTemporalScaler` with Halton jitter; `spatial`: `MTLFXSpatialScaler`; `bilinear`: compute fallback). Temporal needs Wine's loader to have a valid code signature, which `setup.sh` gives it. Without one the bridge uses the spatial scaler and says why, but the title still jitters its frames for temporal, so the image shimmers until `./setup.sh` is run or `spatial` is set |
-| `MACBOX_METALFX_SHARPNESS=<0..1>` | Optional perceptual RCAS post-upscale sharpening strength (default `0`, or title-requested sharpness when non-zero) |
-| `MACBOX_METAL_STRETCH=1` | Stretch presented frame to fill the drawable instead of aspect-preserving letterboxing |
-| `MACBOX_METAL_RETINA=0` | Keep the Metal layer at scale 1 instead of the window's screen scale (by default the drawable matches the window's pixels on Retina displays, so the picture is not upscaled again by the system) |
-| `MACBOX_COMPUTE_BUDGET_MS=<ms>` | Live-gameplay per-frame wait budget for newly compiled compute pipelines (adaptive default: `100` ms on first use when `<= 8` pipelines are queued, dropping to `20` ms during bursts or on repeat frames; setting this fixes an exact budget) |
-| `MACBOX_GRAPHICS_BUDGET_MS=<ms>` | Live-gameplay per-frame wait budget for newly compiled graphics pipelines (adaptive default: `80` ms on first use when `<= 8` pipelines are queued, dropping to `12` ms during bursts or on repeat frames; setting this fixes an exact budget) |
-| `MACBOX_WINDOW_MAX=<WxH>` | Maximum initial window size (e.g. `1280x720`) |
-| `MACBOX_FULLSCREEN=1` | Show the title in a borderless window covering the whole display (the one under the pointer at launch, or the one `MACBOX_WINDOW_SECONDARY` names); moved to another display, it covers that one. `MACBOX_WINDOW_MAX` is then ignored. The title's render resolution is unchanged; upscaling and frame generation output at the display's size (`./macbox.sh --fullscreen`) |
-| `MACBOX_PRESENT_PLANE=<n>` | Override presented swapchain plane index (Series S multi-plane defaults to plane `0`) |
-| `MACBOX_PRESENT_COMPOSITE=0\|1` | Force overlay plane compositing off or on (Series S defaults to `1`) |
-| `MACBOX_SCREEN_PASS_WAIT=<sec>` | Wait budget in seconds for full-screen pipelines (default `15`, `0` disables) |
-| `MACBOX_BVH_BUILDER=0\|1` | Toggle ray-tracing BVH builder execution (`tools/macos/run.sh` defaults to `1`) |
-| `MACBOX_TITLE_ARGV=1` | Give the title `argv` = its exe plus the arguments after `--`, in place of MacBox's own command line |
-| `MACBOX_PACKAGE_OVERLAY=<dir>` | Opt-in read-only overlay directory layered in front of virtual `G:` drive |
-| `MACBOX_METAL_STATS=1\|2\|3` | Hardware Metal profiler (`1`: counters, `2`: GPU pass timings, `3`: per-pipeline compute timing). At any level, a `metal frame times` line every 5 s lists each frame's present-to-present time in ms; the `metal frame summary` line always carries their p50/p95/p99, maximum and count over 100 ms |
-| `MACBOX_METAL_FRAME_TRACE=1` | Log per-present CPU work, pending pipeline requests, and cumulative Metal archive counters |
-| `MACBOX_METAL_AMORTIZE_VIEW_PRUNE=1` | Sweep a large placed-texture descriptor cache shard again only after it grows. Frame summaries with Metal stats report the sweep count and combined CPU milliseconds spent sweeping per rendered frame. Off by default. |
-| `MACBOX_METAL_CLEAN_VERIFY=1\|alternate` | Check previously zero texture pages against zero bytes before computing their hash, and skip upload planning after unchanged rechecks of fully initialized views. `alternate` repeats 30-second off/on/on/off blocks from the first presentation. A summary with `fast_verify_frames` between zero and `verify_frames` spans a transition. |
-| `MACBOX_METAL_FPS_OVERLAY=0` | Disable the Metal present FPS HUD overlay |
-| `MACBOX_METAL_CACHE=<dir>` | Override sharded `MTLBinaryArchive` cache directory |
-| `MACBOX_METAL_ARCHIVE_WRITE=0\\|1` | Read existing pipeline archives without writing new ones (`0`), or allow writes (`1`). `tools/macos/run.sh` defaults to `0` with Wine from an installed CrossOver app bundle. Metal IR caching stays enabled. |
-| `MACBOX_METAL_NO_CACHE=1` | Disable the MacBox Metal disk cache |
-| `MACBOX_METAL_SERIAL_COMPUTE=0\|direct\|pipeline\|1` | Compute encoder sync mode (default `0`: concurrent, only explicit barriers; `direct`: also a barrier on direct compute pipeline switches; `pipeline`: on every compute pipeline switch; `1`: strict serial) |
-| `MACBOX_METAL_PER_CB_RESIDENCY=0` | Attach `MTLResidencySet` to `MTLCommandQueue` instead of per command buffer via `useResidencySet:` (default per-CB) |
-| `MACBOX_PHYSICAL_MAP_STATS=0\|1` | `1`: log a `physical section mapping` line per XMem physical-page section every 5 s while the title maps pages: MiB mapped now, peak and ever mapped, and how many 64 MiB and 256 MiB chunks hold a mapped page now and at peak (default `0`). |
-| `MACBOX_METAL_RT_COMPRESS=1` | Omit speculative `MTLTextureUsageShaderWrite` on pure render targets so Apple7–9 GPUs retain lossless TBDR render-target compression |
-| `MACBOX_METAL_FAST_IR=nan\|0\|1\|2\|3` | Metal Shader Converter instrumentation level (`tools/macos/run.sh` defaults to `nan`: sanitizes sampled NaNs to zero and keeps the hardware bounds checks; `1` drops loop-yield and redundant bounds checks while keeping LOD clamps, position invariance and coherent views) |
-| `MACBOX_METAL_BOUNDS_SHADERS=<hash>[,<hash>...]\|*` | Compute shaders (the first 16 hex digits of the BLAKE3 hash of the title's shader container) that keep the converter's bounds checks at any `MACBOX_METAL_FAST_IR` level, for programs that read past a buffer's end and need D3D12's zeros there; `*` = every compute shader |
-| `MACBOX_TRANSLATE_CLZERO=0\|1` | Toggle PE load-time translation of AMD `clzero` clear loops on hosts without `CLZERO` (auto-enabled on Rosetta / non-AMD hosts) |
-| `MACBOX_REWRITE_TRAPS=0` | Keep emulating trapped AMD-only instructions instead of rewriting each site at its first trap (`monitorx`, `mwaitx`, `rdpru`, single `clwb`, `insertq`; default on) |
-| `MACBOX_FAST_MATH=0\|1` | Toggle fast-math lowering in `gdk-shader` (`tools/macos/run.sh` defaults to `1`) |
-| `MACBOX_FAST_FLUSH=0\|1` | Skip redundant 32-bit denormal flushes in `gdk-shader` (`tools/macos/run.sh` defaults to `1`) |
-| `MACBOX_SHADER_CLEAN=0\|1` | Toggle IR cleanup passes in `gdk-shader` (`tools/macos/run.sh` defaults to `1`) |
-| `MACBOX_UAV_SIZE_LEVEL0=0\|1` | Query mip level 0 for writable image dimensions on Metal (`tools/macos/run.sh` defaults to `1`) |
-| `MACBOX_AUDIO_FOLLOW_DEFAULT=0` | Pin CoreAudio render streams to the startup `AudioDeviceID` (`kAudioUnitSubType_HALOutput`) instead of following macOS default output changes (`kAudioUnitSubType_DefaultOutput`) |
-| `MACBOX_WALK_PARTIAL=auto\|all\|<hashes>` | Opt-in partial wave64 walk opening for cross-lane reads when a full exact walk fails |
-| `MACBOX_TEXTURE_BACK=0\|1` | Copy GPU-written water height/displacement textures back to CPU memory so water physics works (`tools/macos/run.sh` defaults to `1`) |
-| `MACBOX_MOUSE_PAD=0\|1` | Native AppKit mouse-to-gamepad look (`Click window` to capture & hide cursor, `LMB` = RT, `RMB` = LT, `Scroll` = LB/RB, `Esc` / `F8` releases; default `1`) |
-| `MACBOX_MOUSE_SENS=<float>` | Mouse-to-right-stick sensitivity per delta unit (default `0.025`, range `0.001`–`1.0`) |
-| `MACBOX_KEYS=<spec>` | Timed key presses (`<sec>:<Key>[:<hold_sec>],...`, e.g. `16:Enter:0.4`) |
-| `MACBOX_KEYS_FILE=<path>` | Live GameInput state from a local file, polled every 16 ms. Write the held keys separated by spaces or commas, e.g. `W L` to move and turn. Empty or remove the file to release all inputs. Uses the keyboard-to-gamepad mappings below and works without window focus. |
-| `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |
-| `MACBOX_DIAGNOSTICS=1` | Build `tools/macos/run.sh` with the `diagnostics` Cargo feature |
-| `MACBOX_CAPTURE=<dir>` | Save half-size PNGs of presented frames in a diagnostics build. Use a directory outside the repo. On Metal, create an empty `go` file in the directory to request another screenshot while the game runs. |
-| `MACBOX_AB_FILE=<path>` | Select a supported renderer A/B setting while the game runs. For example, launch with `MACBOX_AB=METAL_WAVE_PLAN=0:10` and write `A` for the default or `B` to disable the planner. The file replaces the automatic timer. New command lists use the selected setting. |
+Defaults are the values that apply when you start a title with `./macbox.sh`. Where a default depends on the Mac's memory, it is written as low-ram / balanced / quality, the presets `./macbox.sh` picks for up to 18 GiB, up to 28 GiB and more.
 
-## More environment variables
+### Display and upscaling
 
-Variables not in the table above. "preset" means `./macbox.sh` picks the value by memory. `tools/macos/run.sh` has the real defaults if this table and it disagree.
+| Variable | Default | What it does |
+|---|---|---|
+| `MACBOX_GPU` | `metal` | `metal`: the native Metal backend. `d3d12`: Apple's D3DMetal. |
+| `MACBOX_WINDOW_MAX` | `1280x720` / `1280x720` / `1920x1080` | Largest initial window size, `WxH`. |
+| `MACBOX_FULLSCREEN` | `0` | `1`: a borderless window covering the display under the pointer at launch, or the one `MACBOX_WINDOW_SECONDARY` names. `MACBOX_WINDOW_MAX` is then ignored. The render resolution stays; upscaling and frame generation output at the display's size (`./macbox.sh --fullscreen`). |
+| `MACBOX_METAL_RETINA` | `0` | `1`: draw at the screen's pixel scale on Retina displays. `0`: scale 1. |
+| `MACBOX_METAL_STRETCH` | `0` | `1`: stretch the picture to the window instead of letterboxing. |
+| `MACBOX_FIDELITYFX_METALFX` | `temporal` | The upscaler that stands in for the title's FidelityFX: `temporal`, `spatial` or `bilinear`. Temporal needs a signed Wine loader, which `./setup.sh` makes. Without one the bridge uses spatial and the picture shimmers. |
+| `MACBOX_FIDELITYFX_SPATIAL` | `1` | `0`: run the title's own FidelityFX binaries instead of the MetalFX stand-in. They don't work yet (`DeserializeComputePipelineStateX` returns `E_NOTIMPL`). |
+| `MACBOX_METALFX_SHARPNESS` | the title's | Sharpening after upscaling, `0` to `1`. Unset: the title's own value, or none. |
+| `MACBOX_METALFX_FG` | `0` / `1` / `1` | `1`: MetalFX frame interpolation (macOS 15+). More frames shown, at the cost of GPU time and input latency. |
+| `MACBOX_METAL_FPS_OVERLAY` | `1` | FPS, frame time, CPU and RAM in the top-left corner. `0` hides it. |
+| `MACBOX_PRESENT_PLANE` | auto | The swapchain plane to show. Auto: plane 0 on Series S, otherwise the largest. |
+| `MACBOX_PRESENT_COMPOSITE` | `1` | Composite the UI overlay plane over the scene. |
 
-### Display, Presentation & Upscaling
-| Variable | Values | Default | Description |
-|---|---|---|---|
-| `MACBOX_METALFX_FG` | `0`, `1` | preset | MetalFX Frame Interpolation (`MTLFXFrameInterpolator`, macOS 15+). |
-| `MACBOX_METAL_FPS_OVERLAY` / `MACBOX_FPS_HUD` | `0`, `1` | `1` | Toggle top-left FPS / frame-time / CPU / RAM / `Compiling N` HUD overlay. |
+### Memory, textures and streaming
 
-### Memory, Textures, Caches & Streaming
-| Variable | Values | Default | Description |
-|---|---|---|---|
-| `MACBOX_METAL_MAX_TEX_DIM` | `0`, `128`, `256`, `512`, `1024` | preset | Cap max dimension of streamed compressed mipmapped textures (`0` = uncapped). |
-| `MACBOX_METAL_LAZY_CPU_WRAPS` | `0`, `1` | `0` | `1` defers Metal wiring of CPU-only XMem commits until GPU access (can add traversal stutters). |
-| `MACBOX_UNIX_WATCH` | `0`, `1` | `0` | Unix-side `SIGSEGV` + direct `mprotect` write-watch fast path (can leave some interior scenes dark on some launches; slightly faster outdoors). |
-| `MACBOX_HOT_OPEN` | `0`, `2`..`64` | `2` | Leave hot repeatedly-written pages unguarded temporarily to cut fault overhead. |
-| `MACBOX_DSTORAGE_WORKERS` | integer | `6` | Async DirectStorage I/O & decompression worker threads. |
-| `MACBOX_DSTORAGE_ORDER` / `MACBOX_DSTORAGE_OPTIONS` | `0`, `1` | `1` | Preserve DirectStorage enqueue order and queue submission options. |
-| `MACBOX_DATA_DIR` / `MACBOX_GAME_DIR` / `MACBOX_CONFIG` | path | external | Override runtime save/data dir, game root, or config file (must be outside repo). |
+| Variable | Default | What it does |
+|---|---|---|
+| `MACBOX_METAL_MAX_TEX_DIM` | `128` / `256` / `0` | Largest side of streamed compressed mipmapped textures; `0` = no cap. `run.sh` alone: `128` up to 18 GiB, otherwise by the GPU's working set (`256`, `512` or none). |
+| `MACBOX_METAL_RT_COMPRESS` | `0` | `1`: no speculative shader-write usage on pure render targets, so Apple GPUs keep lossless render-target compression. |
+| `MACBOX_METAL_LAZY_CPU_WRAPS` | `1` / `0` / `0` | `1`: give CPU-only XMem commits to Metal only when the GPU first uses them. Saves memory, can stutter while moving. |
+| `MACBOX_FAULT_TRACKING` | `1` on macOS 27+, else `0` | Write-watch tracking of title memory. Off below macOS 27, where Rosetta cannot resume cross-page 32-byte AVX stores. |
+| `MACBOX_UNIX_WATCH` | `1` | The Unix-side write-watch fast path. Without it, large compute passes hit GPU page faults now and then. With it, some interior scenes can come out dark on some launches. |
+| `MACBOX_NMT_PAGES` | `1` | Fewer guarded pages through staged copy tracking: `count`, `copies`, `views`, `heaps` (can change the picture), `1` = `count,copies,views`, `0` guards everything. |
+| `MACBOX_HOT_OPEN` | `4` | Pages found written at this many takes in a row stay unguarded and are copied at each take. `0` turns it off. |
+| `MACBOX_TEXTURE_BACK` | `1` | Copy GPU-written textures of known kinds back into title memory, such as water height maps the CPU reads for physics. Also takes kinds as `<w>x<h>f<format>,...`. |
+| `MACBOX_NAME_MISSED` | `0` | `1`: a 64 KiB page that shaders reach through computed addresses while no view names it, but a wrap holds, gets named from then on. Without it such reads give 0, which can make ray-traced lighting skip geometry. |
+| `MACBOX_PHYSICAL_MAP_STATS` | `0` | `1`: every 5 s, a line per XMem physical section: MiB mapped now, at peak and ever, and how many 64 and 256 MiB chunks hold a mapped page. |
+| `MACBOX_DSTORAGE_WORKERS` | `3` / `6` / `6` | DirectStorage read and decompression threads. |
+| `MACBOX_DSTORAGE_ORDER` | `1` | Held DirectStorage reads keep their enqueue order. |
+| `MACBOX_DSTORAGE_OPTIONS` | `1` | Queues created with auto-submit off wait for the title's Submit. |
+| `MACBOX_BCPACK_TABLES` | bundled | Another BCPack constant tables file. |
+| `MACBOX_PACKAGE_OVERLAY` | unset | A read-only folder layered in front of the virtual `G:` drive. |
 
-### Metal Pipeline, Barriers, Compilation & Hardware RT
-| Variable | Values | Default | Description |
-|---|---|---|---|
-| `MACBOX_COMPILE_ON_LOAD` | `0`, `1` | `1` | Wait up to 4 s per needed pipeline on cold start so early init dispatches are not dropped. |
-| `MACBOX_PREWARM_ALL` | `0`, `1` | `0` | Queue every created pipeline for background compilation at creation time. |
-| `MACBOX_METAL_WAVE_PLAN` | `0`, `1` | `1` | Per-resource `ComputeWave` compute barrier planner. |
-| `MACBOX_METAL_RES_BARRIER` | `0`, `1` | `1` | Resource-scoped Metal barriers instead of global barriers where safe. |
-| `MACBOX_METAL_TBDR_PIPELINE` | `0`, `1` | `1` | Pipeline TBDR render passes on Apple Silicon. |
-| `MACBOX_METAL_MERGE_PASSES` | `0`, `1` | `1` | Merge consecutive compatible render passes. |
-| `MACBOX_METAL_DIRECT_INDIRECT_COMPUTE` | `0`, `1`, `2` | `1` | Direct dispatch for single-record uncounted indirect compute. |
-| `MACBOX_METAL_HW_RT` | `0`, `1` | `0` | Experimental Metal hardware BLAS/TLAS acceleration structure builder. |
-| `MACBOX_METAL_HW_RT_SHADERS` | `0`, `1` | `0` | Route eligible RT shader sites to Metal hardware `RayQuery` (requires `MACBOX_METAL_HW_RT=1`). |
-| `MACBOX_METAL_HW_RT_ALL` | `0`, `1` | `0` | Lower all RT sites to opaque hardware `RayQuery` (experimental; heavier GPU cost). |
+### Paths and caches
 
-### Shader Translation & Wave64 Lowering
-| Variable | Values | Default | Description |
-|---|---|---|---|
-| `MACBOX_PAIRED_WAVES` | `0`, `1` | `0` (presets) / `1` (`run.sh`) | Paired wave64-to-SIMD32 compute lowering (`0` = `--no-paired-waves`). |
-| `MACBOX_HALVES_ORDER` | `0`, `1` | `1` | Order wave64 UAV loads across 32-lane halves (reduces 1-frame geometry popping). |
-| `MACBOX_HALVES_EXCHANGE` / `MACBOX_HALVES_WALK` | `0`, `1` | `1` | Cross-half lane exchange through threadgroup memory and uniform skip walking. |
-| `MACBOX_HALVES_LDS_ORDER` / `MACBOX_HALVES_SHARED_LDS` | `0`, `1` | `1` | Ordering barriers for shared LDS in 1-wave64 groups. |
-| `MACBOX_HALVES_LOCAL` | `0`, `1` | `1` | Allow half-local wave reads when cross-half exchange is not applicable. |
-| `MACBOX_PAIRED_FIRST` | `0`, `1` | `0` | With `MACBOX_PAIRED_WAVES=1` and `MACBOX_HALVES_LOCAL=1`: translate each program without half-local reads first (exact pairing), half-local reads only as the fallback. Removes 4-row bands at edges from 8x8-tile wave reductions; costs GPU time (measured: frame GPU time ~30 ms to ~49 ms on a 24 GB M5 Pro). |
-| `MACBOX_FAST_MATH` / `MACBOX_FAST_FLUSH` / `MACBOX_F16_HOST` / `MACBOX_EARLY_DEPTH` / `MACBOX_SHADER_CLEAN` | `0`, `1` | `1` | Shader IR cleanup, fast-math, flush-to-zero, native FP16, and early depth-stencil flags. |
-| `MACBOX_UAV_SIZE_LEVEL0` / `MACBOX_CODE_TABLE_LOADS` | `0`, `1` | `1` | Level-0 UAV size queries and code-table load handling. |
-| `MACBOX_SHADER_LOOP_LIMIT` | integer | default | Override translated shader loop iteration guard limit. |
+All of these must be outside the repository.
 
-### Input (Keyboard, Mouse & Gamepad)
-| Variable | Values | Default | Description |
-|---|---|---|---|
-| `MACBOX_KEYMAP` | `pc`, `legacy` | `pc` | `pc` enables native PC gaming WASD/mouse binds; `legacy` uses raw gamepad mapping. |
-| `MACBOX_MOUSE_DEADZONE` | float | `0.16` | Right-stick deadzone compensation for mouse look. |
-| `MACBOX_STEER_RAMP` | `0`, `1` | `1` | Smooth analog steering ramp on `A`/`D` for driving. |
-| `MACBOX_INPUT_LATCH` / `MACBOX_INPUT_REFOCUS` | `0`, `1` | `1` | Latch fast key taps between polls and clear held keys on window refocus. |
-| `MACBOX_PROMPTS` | `auto`, `playstation`, `xbox`, `keys` | `auto` | Button pictures: `auto` shows PlayStation symbols when a DualSense is connected at start, otherwise the title's Xbox ones; `keys` shows the keyboard keys. Only for title builds the prompt hook knows; others keep Xbox. |
+| Variable | Default | What it does |
+|---|---|---|
+| `MACBOX_CACHE_DIR` | `~/Library/Caches/macbox-gdk/cache` | Translated shaders. `run.sh` alone: inside the Wine prefix. |
+| `MACBOX_METAL_CACHE` | `~/Library/Caches/macbox-gdk/metal-cache` | Metal pipeline archives. |
+| `MACBOX_METAL_NO_CACHE` | unset | Set: no Metal disk cache. |
+| `MACBOX_METAL_ARCHIVE_WRITE` | `1` | `0`: read pipeline archives but write none. `run.sh` sets `0` with the Wine of an installed CrossOver app. |
+| `MACBOX_DATA_DIR` | `~/Library/Application Support/macbox-gdk/data` | Saves and persistent storage. |
+| `MACBOX_GAME_DIR` | unset | Another game root. |
+| `MACBOX_CONFIG` | unset | A config file. |
 
-### Profiling & Debugging
-| Variable | Values | Default | Description |
-|---|---|---|---|
-| `MACBOX_READ_WATCH` | `0`, `1` | `0` | CPU read-watch diagnostics for `texback`. |
-| `MACBOX_REFUSED_DUMP` | Windows path | unset | Write the container of each shader that does not translate to `<dir>/<hash>.dxbc` (outside the repository), for `tools/macos/run.sh translate <dir>` offline. `MACBOX_REFUSED_DUMP_ALL=1` writes every shader. Game data: never commit or share. |
-| `MTL_CAPTURE_ENABLED` | `0`, `1` | `0` | Enable Xcode Metal GPU Frame Capture attachment (`Debug -> Attach to Process`). |
+### Metal pipelines and compilation
 
-## Presets by memory
+| Variable | Default | What it does |
+|---|---|---|
+| `MACBOX_COMPILE_ON_LOAD` | `1` | Wait for cold-start shader compiles instead of dropping early draws and dispatches. |
+| `MACBOX_PREWARM_ALL` | `0` | `1`: compile every pipeline the title creates right away (`./macbox.sh --prewarm`). |
+| `MACBOX_SCREEN_PASS_WAIT` | `15` | Seconds a full-screen pass may wait for its pipelines (at most 25; `0` off). |
+| `MACBOX_COMPUTE_BUDGET_MS` | adaptive | How long a frame waits for a new compute pipeline. Adaptive: 500 ms in the first 300 frames, then 6 ms, or 4 ms while more than 8 are queued. A number fixes it. |
+| `MACBOX_GRAPHICS_BUDGET_MS` | adaptive | The same for graphics pipelines: 500 ms, then 4 ms, or 2 ms in bursts. |
+| `MACBOX_METAL_SERIAL_COMPUTE` | `0` | Compute encoder sync. `0`: concurrent, only explicit barriers. `direct`: also a barrier on direct compute pipeline switches. `pipeline`: on every compute pipeline switch. `1`: strict serial. |
+| `MACBOX_METAL_WAVE_PLAN` | `1` | The per-resource compute barrier planner. |
+| `MACBOX_METAL_RES_BARRIER` | `1` | Resource-scoped barriers instead of global ones where safe. |
+| `MACBOX_METAL_TBDR_PIPELINE` | `1` | Pipelined tile-based render passes. |
+| `MACBOX_METAL_MERGE_PASSES` | `1` | Merge consecutive compatible render passes. |
+| `MACBOX_METAL_DIRECT_INDIRECT_COMPUTE` | `1` | Dispatch single-record uncounted indirect compute directly. `2`: also split with a fence after writes. `0` off. |
+| `MACBOX_METAL_AMORTIZE_VIEW_PRUNE` | `1` | Sweep a large placed-texture descriptor cache shard again only after it grows. |
+| `MACBOX_METAL_CLEAN_VERIFY` | `1` | Check zero texture pages against zero bytes before hashing, and skip upload planning for unchanged views. `alternate` switches it off and on in 30 s blocks for comparison. |
+| `MACBOX_METAL_PER_CB_RESIDENCY` | `0` | `1`: attach the residency set to each command buffer instead of the queue. |
+| `MACBOX_METAL_FAST_IR` | `nan` | Metal Shader Converter checks. `nan`: sampled NaNs become 0, hardware bounds checks stay. `1`: drop loop-yield and redundant bounds checks. Also `0`, `2`, `3`. |
+| `MACBOX_METAL_BOUNDS_SHADERS` | unset | Compute shaders (16-digit hashes, or `*` for all) that keep the converter's bounds checks at any `MACBOX_METAL_FAST_IR` level, for programs that read past a buffer's end. |
+| `MACBOX_METAL_HW_RT` | `0` | `1`: build acceleration structures with Metal hardware ray tracing (experimental). |
+| `MACBOX_METAL_HW_RT_SHADERS` | `0` | `1` (with `MACBOX_METAL_HW_RT=1`): eligible ray-tracing shader sites use hardware `RayQuery`. |
+| `MACBOX_METAL_HW_RT_ALL` | `0` | `1`: all ray-tracing sites use opaque hardware `RayQuery` (heavier on the GPU). |
+| `MACBOX_BVH_BUILDER` | `1` | Run the title's ray-tracing BVH builder. |
 
-`./macbox.sh` picks one of these by itself. To set one by hand:
+### Shader translation
 
-```bash
-# 16 GiB Apple Silicon Mac (lowest RAM footprint; run.sh also auto-applies these on <=16 GiB Macs)
-MACBOX_GPU=metal MACBOX_METAL_RETINA=0 MACBOX_METAL_RT_COMPRESS=1 \
-MACBOX_WINDOW_MAX=1280x720 MACBOX_METAL_MAX_TEX_DIM=128 MACBOX_METALFX_FG=0 \
-  tools/macos/run.sh run --execute --console series-s /path/to/title.exe
+| Variable | Default | What it does |
+|---|---|---|
+| `MACBOX_SHADER_REPLACE` | built-in set | Hand-written shaders for some title programs instead of their translation: `crates/gdk-gpu/shaders/replace/<hash>.<stage>.hlsl`, compiled at build time with the helper DXC (`run.sh` builds it from D3DMetal's `libdxcompiler.dylib`). A folder: its `<hash>.<stage>.dxil` files instead, with bindings a subset of the translation's. `0` turns replacements off. |
+| `MACBOX_SKIP_PIPELINES` | unset | Leave out pipelines that use these shaders (16-digit hashes), e.g. to drop an effect that renders wrongly. A workaround, not a fix. |
+| `MACBOX_PAIRED_WAVES` | `0` | `1`: wave64 compute runs console lanes n and n+32 together in one 32-lane Apple SIMD group. |
+| `MACBOX_PAIRED_FIRST` | `0` | `1` (with `MACBOX_PAIRED_WAVES=1`): try exact pairing first, half-local reads only as fallback. Removes 4-row bands at edges; costs GPU time (frame GPU time ~30 to ~49 ms on a 24 GB M5 Pro). |
+| `MACBOX_HALVES_LOCAL` | `1` | Wave64 programs that read across 32-lane halves may run each half as its own wave. |
+| `MACBOX_HALVES_ORDER` | `1` | Group barriers where a wave64 program loads a UAV after another lane's store. |
+| `MACBOX_HALVES_EXCHANGE` / `MACBOX_HALVES_WALK` | `1` | Hand lane reads across halves over through group-shared memory, and walk the skips around them. |
+| `MACBOX_HALVES_LDS_ORDER` / `MACBOX_HALVES_SHARED_LDS` | `1` | One-wave64 groups share LDS between their halves, with barriers where they order it. |
+| `MACBOX_WALK_PARTIAL` | unset | `auto`, `all` or shader hashes: open partial walks for cross-lane reads when a full exact walk fails. |
+| `MACBOX_FAST_MATH` | `1` | Leave out min/max/multiply fix-ups that a known operand makes unnecessary. |
+| `MACBOX_FAST_FLUSH` | `1` | Skip flushing values that cannot be denormals. |
+| `MACBOX_SHADER_CLEAN` | `1` | IR cleanup passes. |
+| `MACBOX_F16_HOST` | `1` | 16-bit float results go through the host's conversion. |
+| `MACBOX_EARLY_DEPTH` | `1` | Pixel programs that ask for the depth test first get the early depth-stencil flag. |
+| `MACBOX_UAV_SIZE_LEVEL0` | `1` | Size queries on writable images ask for mip level 0. |
+| `MACBOX_CODE_TABLE_LOADS` | `1` | Buffer loads through a descriptor around the code's constant table read the table. |
+| `MACBOX_SHADER_LOOP_LIMIT` | `16384` | Passes a translated loop may make before it stops. |
+| `MACBOX_TRANSLATE_CLZERO` | auto | Rewrite AMD `clzero` clear loops at load time. Auto: on hosts without `CLZERO`, which includes Rosetta. |
+| `MACBOX_REWRITE_TRAPS` | `1` | Rewrite each trapped AMD-only instruction (`monitorx`, `mwaitx`, `rdpru`, single `clwb`, `insertq`) at its first trap. `0` keeps emulating it. |
 
-# 24 GiB Apple Silicon Mac (best balance of stability, RAM, and FPS)
-MACBOX_GPU=metal MACBOX_METAL_RETINA=0 MACBOX_METAL_RT_COMPRESS=1 \
-MACBOX_WINDOW_MAX=1280x720 MACBOX_METAL_MAX_TEX_DIM=256 \
-  tools/macos/run.sh run --execute /path/to/title.exe
+### Input and audio
 
-# 32 GiB+ Apple Silicon Mac (higher visual fidelity)
-MACBOX_GPU=metal MACBOX_METAL_RT_COMPRESS=1 \
-MACBOX_WINDOW_MAX=1920x1080 MACBOX_METAL_MAX_TEX_DIM=1024 \
-  tools/macos/run.sh run --execute /path/to/title.exe
+| Variable | Default | What it does |
+|---|---|---|
+| `MACBOX_KEYMAP` | `pc` | `pc`: WASD and mouse binds. Anything else: the raw gamepad mapping. |
+| `MACBOX_MOUSE_PAD` | `1` | Mouse look on the right stick. Click the window to capture the cursor; `Esc` or `F8` releases. Left button RT, right button LT, scroll LB/RB. |
+| `MACBOX_MOUSE_SENS` | `1.0` | Mouse look sensitivity multiplier, `0.1` to `8`. |
+| `MACBOX_MOUSE_DEADZONE` | `0.16` | Right-stick deadzone compensation for mouse look, `0` to `0.45`. |
+| `MACBOX_STEER_RAMP` | `1` | Ramp analog steering on `A`/`D` for driving. |
+| `MACBOX_INPUT_LATCH` | `1` | Presses and releases between two polls show in the next one. |
+| `MACBOX_INPUT_REFOCUS` | `1` | Keys still down when the window gets focus back wait for their release. |
+| `MACBOX_PAD_RUMBLE` | `0` | `1`: pass the title's rumble on to the controller. |
+| `MACBOX_PROMPTS` | `auto` | Button pictures: `auto` shows PlayStation symbols when a DualSense is connected at start, `playstation`, `xbox`, or `keys` for keyboard keys. Only for title builds the prompt hook knows. |
+| `MACBOX_KEYS` | unset | Timed key presses, `<sec>:<Key>[:<hold_sec>],...`, e.g. `16:Enter:0.4`. |
+| `MACBOX_KEYS_FILE` | unset | Held keys read from a file every 16 ms, separated by spaces or commas, e.g. `W L`. Empty or remove the file to release them. Works without window focus. |
+| `MACBOX_AUDIO_FOLLOW_DEFAULT` | `1` | Follow macOS default output device changes. `0` pins the device found at start. |
 
-# Profiling a slow scene (prints GPU pass timings + CPU/memory breakdown)
-MACBOX_GPU=metal MACBOX_LOG=info MACBOX_METAL_STATS=2 \
-MACBOX_METAL_RETINA=0 MACBOX_METAL_RT_COMPRESS=1 MACBOX_WINDOW_MAX=1280x720 \
-  tools/macos/run.sh run --execute /path/to/title.exe
-```
+### Debugging
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MACBOX_LOG` | `info` | Log level: `off`, `error`, `warn`, `info`, `debug`, `trace`. |
+| `MACBOX_METAL_STATS` | `0` | Metal profiler. `1`: counters, `2`: GPU pass timings, `3`: per-pipeline compute timing. A `metal frame summary` line with frame time percentiles is logged at any level. |
+| `MACBOX_METAL_FRAME_TRACE` | `0` | `1`: log per-present CPU work, pending pipeline requests and archive counters. |
+| `MACBOX_DIAGNOSTICS` | `0` | `1`: `run.sh` builds with the `diagnostics` Cargo feature. |
+| `MACBOX_CAPTURE` | unset | Diagnostics builds: save half-size PNGs of presented frames to this folder (outside the repo). On Metal, an empty `go` file there asks for another screenshot. |
+| `MACBOX_AB_FILE` | unset | Switch a supported renderer A/B setting while the game runs: launch with e.g. `MACBOX_AB=METAL_WAVE_PLAN=0:10`, then write `A` or `B` to the file. |
+| `MACBOX_REFUSED_DUMP` | unset | Write each shader that does not translate to `<dir>/<hash>.dxbc`, for `tools/macos/run.sh translate <dir>`. `MACBOX_REFUSED_DUMP_ALL=1` writes every shader. Game data: never commit or share. |
+| `MACBOX_TITLE_ARGV` | `0` | `1`: the title's `argv` is its exe plus the arguments after `--`, not MacBox's own command line. |
+| `MTL_CAPTURE_ENABLED` | unset | `1`: allow Xcode Metal frame capture (Debug, Attach to Process). |
+
+## Presets
+
+`./macbox.sh` picks one by memory; `--preset` chooses another.
+
+| Preset | Console | Window | Max texture side | Frame generation | Other |
+|---|---|---|---|---|---|
+| `low-ram` (up to 18 GiB) | Series S | 1280x720 | 128 | off | lazy CPU wraps, tighter heaps, 3 DirectStorage and pipeline workers |
+| `balanced` (up to 28 GiB) | Series S | 1280x720 | 256 | on | |
+| `quality` (more) | Series X | 1920x1080 | no cap | on | |
+| `bench` | Series S | 1280x720 | 256 | off | `MACBOX_METAL_STATS=2`, `MACBOX_LOG=info` |
+
+All presets turn Retina, render-target compression, hardware ray tracing and paired waves off.
 
 ## Controllers & Keyboard/Mouse
 
 Wine is built with SDL2 (`tools/macos/build-deps.sh`). Xbox controllers work out of the box via XInput, and PlayStation 5 DualSense / DualSense Edge controllers work out of the box over USB and Bluetooth via direct HID input (`Cross` = A, `Circle` = B, `Square` = X, `Triangle` = Y, `L1`/`R1` = LB/RB, `L2`/`R2` = LT/RT, `L3`/`R3` = LS/RS, `Options` = Menu, `Create` or Touchpad click = View). `tools/macos/run.sh` turns rumble off (`MACBOX_PAD_RUMBLE=0`); set `MACBOX_PAD_RUMBLE=1` to keep it. For DualShock 4 controllers, if HID input conflicts with SDL2, disable hidraw in the Wine prefix registry (`HKLM\System\CurrentControlSet\Services\WineBus` → `DisableHidraw = 1`).
 
-A Wine built without SDL2 (on macOS, only the IOHID bus) lists a DualSense as a plain HID gamepad, and XInput then has no pad. MacBox reads DualSense and DualSense Edge pads through HID itself in that case: an XInput slot with no pad takes the next such pad (cross A, circle B, square X, triangle Y, options Menu, create and the touchpad View; no rumble). `MACBOX_HID_PADS=0` turns this off.
+A Wine built without SDL2 (on macOS, only the IOHID bus) lists a DualSense as a plain HID gamepad, and XInput then has no pad. MacBox reads DualSense and DualSense Edge pads through HID itself in that case: an XInput slot with no pad takes the next such pad (cross A, circle B, square X, triangle Y, options Menu, create and the touchpad View; no rumble).
 
 When no physical controller is connected, keyboard + mouse drive a virtual Xbox gamepad:
 - **Left stick:** `W` / `A` / `S` / `D`
