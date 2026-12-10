@@ -1,0 +1,9 @@
+# Tests the landing gate leaves out, and why. They stay in the suite as known
+# problems. gate.sh posts this list with the gated tests to the hub (topic
+# gate) whenever either changes, so everyone can see what the gate checks.
+# Update it together with MACBOX_SUITE_TESTS in the lander's lander.env.
+#
+# One test per line: spot:test (or *:test for every spot), then the reason.
+*:sanity            shimmer, fails on main now and then
+interior:light      dark rooms
+sidewalk:close-up   stripes and darkening now and then

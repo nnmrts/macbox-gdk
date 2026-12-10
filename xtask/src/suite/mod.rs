@@ -64,9 +64,10 @@ pub enum Cmd {
         cmd: ratchet::Cmd,
     },
     /// The owner's landing override for the checked-out batch: prints
-    /// `run <sha>`, `skip <sha>` or `none`.
+    /// `run <sha> [reason]`, `skip <sha> [reason]` or `none`.
     Override {
-        /// One commit sha per line, optionally followed by `skip`.
+        /// One commit sha per line, optionally followed by `skip`, then the
+        /// reason.
         #[arg(long)]
         file: PathBuf,
         /// Where the batch starts: commits from its merge base with HEAD.

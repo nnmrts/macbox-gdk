@@ -120,10 +120,20 @@ To seed: run the full suite on main two or three times (`cargo xtask suite run -
 ### The owner's override
 
 The owner can always land a batch the gate blocks. The override file (`$SOMMELIER_RUNS/landing.override`, or `$MACBOX_SUITE_OVERRIDE`) holds one line per override; only someone with access to this Mac can write it:
-- `<sha> [comment]`: the gate still runs the suite (the results are kept), prints `macbox-gate: overridden by owner for <sha>` and passes. In ratchet mode it accepts the run, since main then really has those values; otherwise every later batch would be judged against a level main no longer has.
-- `<sha> skip [comment]`: passes without running the suite, and leaves the baseline alone.
+- `<sha> [reason]`: the gate still runs the suite (the results are kept), prints `macbox-gate: overridden by owner for <sha>` and passes. In ratchet mode it accepts the run, since main then really has those values; otherwise every later batch would be judged against a level main no longer has.
+- `<sha> skip [reason]`: passes without running the suite, and leaves the baseline alone.
 
-The sha is 7 to 40 hex digits; `#` starts a comment line. It matches when it begins the sha of any commit in the batch (from its merge base with `origin/main`, or `MACBOX_GATE_BASE`, to HEAD), or names a commit with the same patch id as one of them, such as a branch's commit before the lander rebased it. The last matching line decides. Every gate run prints `macbox-gate: gating <sha>` with the commit it tests. Delete a line once its batch has landed.
+The sha is 7 to 40 hex digits; `#` starts a comment line. It matches when it begins the sha of any commit in the batch (from its merge base with `origin/main`, or `MACBOX_GATE_BASE`, to HEAD), or names a commit with the same patch id as one of them, such as a branch's commit before the lander rebased it. The last matching line decides. Every gate run prints `macbox-gate: gating <sha>` with the commit it tests. Delete a line once its batch has landed. Every override is posted on the hub with its reason (next section), so write one.
+
+### What the gate posts on the hub
+
+With `SOMMELIER_BIN`, `SOMMELIER_URL` and `SOMMELIER_ORCH_TOKEN` set (the lander's `lander.env` has them), the gate posts short plain lines with `sommelier send CHAT "<line>" --topic gate`. Chat messages are in the hub's public view. Without those settings it posts nothing, and a failed post never changes the verdict. The lines:
+- every owner override: the sha, the reason, and what it overrode (the blocking tests with value and limit, or why the run broke off), and whether the ratchet moved its anchors. An override that was not needed is posted too;
+- one verdict per batch: `gate <sha>: passed`, `blocked: <test> <value> (allowed ...)` (in ratchet mode noting a rerun), `not judged: machine busy` or another reason the lander retries, or `passed by owner override`;
+- `gate waiting: <reason>` once when it starts waiting for the Mac (hold file, pause file, the game already running, the run lock), and `gate resumed after N min` when it goes on;
+- the gated tests and the ones left out with their reasons, whenever that list changes. The reasons live in `tools/macos/game/suite/gate-left-out.txt`; keep it in step with `MACBOX_SUITE_TESTS`.
+
+The lines hold commit shas, test ids, numbers and the owner's reasons, never paths (beyond `~`) or other apps' names.
 
 ## How a run goes
 

@@ -14,10 +14,18 @@
 # (docs/suite.md, "The ratchet"). When tests are worse, it runs only those
 # once more and blocks only if they are worse again.
 #
-# The owner's override: a line `<sha> [comment]` in the override file
+# The owner's override: a line `<sha> [reason]` in the override file
 # ($SOMMELIER_RUNS/landing.override) naming a commit of the batch makes the
 # gate run the suite as usual but pass (the ratchet accepts the run); a line
-# `<sha> skip [comment]` passes without running it.
+# `<sha> skip [reason]` passes without running it.
+#
+# What it tells the hub: with SOMMELIER_BIN, SOMMELIER_URL and
+# SOMMELIER_ORCH_TOKEN set (as in the lander's lander.env) it posts plain
+# lines with `sommelier send CHAT ... --topic gate`: every owner override
+# with its reason and what it overrode, one verdict line per batch, when it
+# starts and stops waiting for the Mac, and the gated tests with those left
+# out (gate-left-out.txt) whenever that list changes. Without them it posts
+# nothing. A failed post never changes the verdict.
 #
 # Meant as Sommelier's repository check (docs/sommelier.md):
 #   SOMMELIER_REPO_CHECK='sh tools/macos/game/suite/gate.sh'
@@ -61,13 +69,41 @@
 #   MACBOX_GATE_POLL     seconds between checks while it waits (60)
 #   MACBOX_GATE_ASSUME_RUNNING=1  treat the game as running (tests the wait
 #                        without a game)
+#   SOMMELIER_BIN, SOMMELIER_URL, SOMMELIER_ORCH_TOKEN (a token file)
+#                        where and as whom it posts (above)
 
 ROOT=$(cd "$(dirname "$0")/../../../.." && pwd)
 GAME_OUT=${GAME_OUT:-$HOME/Library/Caches/macbox-gdk/game}
 HOLD=${MACBOX_SUITE_HOLD:-$HOME/.macbox-suite-hold}
+SHA=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)
+SHORT=$(printf '%.12s' "$SHA")
+
+# Posts one plain line to the hub (topic gate), or quietly nothing when the
+# client, the hub or the token is not set. Fails (status 1) only for the
+# caller's bookkeeping; the gate goes on either way.
+post() {
+	[ -n "${SOMMELIER_BIN:-}" ] && [ -x "$SOMMELIER_BIN" ] && [ -n "${SOMMELIER_URL:-}" ] && [ -n "${SOMMELIER_ORCH_TOKEN:-}" ] || return 1
+	body=$(printf '%s' "$*" | tr '\n\t' '  ' | tr -d '\000-\037' | cut -c1-590)
+	SOMMELIER_TOKEN_FILE=$SOMMELIER_ORCH_TOKEN perl -e 'alarm shift; exec @ARGV' 20 \
+		"$SOMMELIER_BIN" send CHAT "$body" --topic gate >/dev/null 2>&1
+}
+
+# The batch's verdict on the hub: one line.
+verdict() {
+	post "gate $SHORT: $*"
+}
+
+# A path with ~ for the home folder (what the hub may see).
+tildify() {
+	case $1 in
+	"$HOME"/*) printf '~/%s' "${1#"$HOME"/}" ;;
+	*) printf '%s' "$1" ;;
+	esac
+}
 
 refuse() {
 	echo "macbox-gate: refused: $*"
+	verdict "not judged: ${WHY:-$*}; the lander tries again"
 	exit 2
 }
 
@@ -94,9 +130,39 @@ xtask() {
 	(cd "$ROOT" && cargo run --quiet --package xtask -- "$@")
 }
 
+# The tests this gate runs, comma-separated: MACBOX_SUITE_TESTS, else the
+# enabled tests (in ratchet mode all tests) of the chosen spots.
+gated_tests() {
+	if [ -n "${MACBOX_SUITE_TESTS:-}" ]; then
+		printf '%s\n' "$MACBOX_SUITE_TESTS"
+		return
+	fi
+	xtask suite list 2>/dev/null | awk -v spots=",${MACBOX_SUITE_SPOTS:-}," -v all="$RATCHET" '
+		/^\[/ {
+			id = $0; sub(/^\[[a-z ]*\] /, "", id); sub(/:.*/, "", id)
+			use = (spots == ",," ? $0 ~ /^\[on/ : index(spots, "," id ",") > 0)
+			next
+		}
+		use && (all == 1 || $0 ~ /^ *\[on/) { t = $0; sub(/^ *\[[a-z ]*\] /, "", t); sub(/ .*/, "", t); print t }
+	' | paste -s -d, -
+}
+
+# The gated tests and those left out with their reasons
+# (gate-left-out.txt), posted when the list changed since the last post.
+post_tests() {
+	[ -n "${SOMMELIER_BIN:-}" ] && [ -n "${SOMMELIER_URL:-}" ] && [ -n "${SOMMELIER_ORCH_TOKEN:-}" ] || return 0
+	left=$(sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' "$ROOT/tools/macos/game/suite/gate-left-out.txt" 2>/dev/null \
+		| awk '{ id = $1; $1 = ""; sub(/^ +/, ""); printf "%s%s (%s)", (n++ ? "; " : ""), id, $0 }')
+	msg="gate tests: $(gated_tests | sed 's/,/, /g') | left out: ${left:-none}"
+	last=$SOMMELIER_RUNS/gate-tests.posted
+	[ "$(cat "$last" 2>/dev/null)" = "$msg" ] && return 0
+	post "$msg" && printf '%s\n' "$msg" > "$last"
+}
+
 # The commit being gated, for the lander log (the sha to name in the
 # override file).
-echo "macbox-gate: gating $(git -C "$ROOT" rev-parse HEAD 2>/dev/null)"
+echo "macbox-gate: gating $SHA"
+post_tests
 over=none
 if [ -s "$OVERRIDE" ]; then
 	over=$(xtask suite override --file "$OVERRIDE" --base "${MACBOX_GATE_BASE:-origin/main}" 2>&1 | tail -1)
@@ -108,18 +174,36 @@ if [ -s "$OVERRIDE" ]; then
 		;;
 	esac
 fi
+# `run|skip <sha> [reason]`.
+OSHA=$(printf '%s\n' "$over" | awk '{ print $2 }')
+OWHY=$(printf '%s\n' "$over" | cut -s -d' ' -f3-)
 case $over in
 skip\ *)
-	echo "macbox-gate: overridden by owner for ${over#skip } (suite not run)"
+	echo "macbox-gate: overridden by owner for $OSHA (suite not run)"
+	post "owner override for $OSHA: suite not run (skip). Reason: ${OWHY:-none given}"
+	verdict "passed by owner override, suite not run"
 	exit 0
 	;;
 esac
 
-# The owner's override for a run that does not pass: say so and pass.
+# The owner's override for a run that does not pass: say so, here and on
+# the hub with what it overrode ($OVERRODE), and pass.
 overridden() {
-	[ "$RATCHET" = 1 ] && [ -s "${R:-}" ] && xtask suite ratchet accept "$R" --baseline "$BASELINE" --reset-anchors 2>&1 | relay
-	echo "macbox-gate: overridden by owner for ${over#run }"
+	reset=
+	if [ "$RATCHET" = 1 ] && [ -s "${R:-}" ]; then
+		xtask suite ratchet accept "$R" --baseline "$BASELINE" --reset-anchors 2>&1 | relay
+		reset="; the ratchet accepted the run and moved its anchors to it"
+	fi
+	echo "macbox-gate: overridden by owner for $OSHA"
+	post "owner override for $OSHA. Reason: ${OWHY:-none given}. It overrode: ${OVERRODE:-?}$reset"
+	verdict "passed by owner override (blocked: ${OVERRODE:-?})"
 	exit 0
+}
+
+# The override was not needed: say so.
+not_needed() {
+	echo "macbox-gate: overridden by owner for $OSHA (passed anyway)"
+	post "owner override for $OSHA not needed: the run passed. Reason given: ${OWHY:-none}"
 }
 
 POLL=${MACBOX_GATE_POLL:-60}
@@ -127,23 +211,25 @@ POLL=${MACBOX_GATE_POLL:-60}
 # The first reason not to start a game, or nothing.
 busy() {
 	if [ -e "$HOLD" ]; then
-		echo "hold file $HOLD exists"
+		echo "the owner's hold file $(tildify "$HOLD") exists"
 	elif [ -e "$SOMMELIER_RUNS/.pause" ]; then
-		echo "Sommelier's pause file $SOMMELIER_RUNS/.pause exists"
+		echo "Sommelier's pause file $(tildify "$SOMMELIER_RUNS/.pause") exists"
 	elif game_running; then
-		echo "the game is already running"
+		echo "the game is already running (someone is playing)"
 	fi
 }
 
 # Waits until nothing keeps the game from starting, saying why every 10
-# minutes.
+# minutes here, and once on the hub when it starts and when it resumes.
 wait_free() {
 	since=0
 	while why=$(busy) && [ -n "$why" ]; do
+		[ $since = 0 ] && post "gate waiting: $why"
 		[ $((since % 600)) -lt "$POLL" ] && echo "macbox-gate: waiting ($since s): $why"
 		sleep "$POLL"
 		since=$((since + POLL))
 	done
+	[ $since -gt 0 ] && post "gate resumed after $((since / 60)) min"
 }
 wait_free
 
@@ -157,10 +243,13 @@ until mkdir "$LOCK" 2>/dev/null; do
 		rm -rf "$LOCK"
 		continue
 	fi
-	[ $((waited % 600)) -lt 5 ] && echo "macbox-gate: waiting ($waited s): the run lock is held by '$(cat "$LOCK/label" 2>/dev/null)'"
+	label=$(cat "$LOCK/label" 2>/dev/null)
+	[ $waited = 0 ] && post "gate waiting: the Mac's run lock is held by '$label'"
+	[ $((waited % 600)) -lt 5 ] && echo "macbox-gate: waiting ($waited s): the run lock is held by '$label'"
 	sleep 5
 	waited=$((waited + 5))
 done
+[ $waited -gt 0 ] && post "gate resumed after $((waited / 60)) min"
 echo $$ > "$LOCK/pid"
 echo game-suite > "$LOCK/label"
 echo "${MACBOX_GATE_SECS:-1500}" > "$LOCK/secs"
@@ -206,20 +295,26 @@ fi
 if ! cargo build --quiet --release -p gdk-run --features diagnostics --target x86_64-pc-windows-gnullvm > "$OUT/build.log" 2>&1; then
 	echo "suite: the game build failed, last lines of $OUT/build.log:"
 	tail -5 "$OUT/build.log" | cut -c1-200 | relay
+	OVERRODE="the game build failed"
 	[ "$over" != none ] && overridden
+	verdict "blocked: the game build failed"
 	exit 1
 fi
 R=$OUT/results.json
 if ! cargo run --quiet --package xtask -- "$@" > "$OUT/gate.log" 2>&1; then
 	echo "suite: the run itself failed, last lines of $OUT/gate.log:"
 	tail -5 "$OUT/gate.log" | cut -c1-200 | relay
+	OVERRODE="the suite run broke off"
 	[ "$over" != none ] && overridden
+	verdict "blocked: the suite run broke off"
 	exit 1
 fi
 
 [ -s "$R" ] || {
 	echo "suite: no results.json in $OUT"
+	OVERRODE="the run left no results"
 	[ "$over" != none ] && overridden
+	verdict "blocked: the run left no results"
 	exit 1
 }
 jq -r '
@@ -245,9 +340,20 @@ if [ "$RATCHET" != 1 ]; then
 		and ([.spots[]?.tests[]?] | length > 0)
 		and all(.spots[]?.tests[]?; .status == "pass" or .status == "info")' "$R" >/dev/null
 	rc=$?
-	[ $rc != 0 ] && [ "$over" != none ] && overridden
-	[ "$over" != none ] && echo "macbox-gate: overridden by owner for ${over#run } (passed anyway)"
-	exit $rc
+	if [ $rc != 0 ]; then
+		# The failing tests in a few words: test, status, value, limit.
+		OVERRODE=$(jq -r '[.spots[]? as $s | $s.tests[]? | select(.status != "pass" and .status != "info")
+			| "\($s.id):\(.id) \(.status // "?") value \(.value // "none")"
+			+ ([(.limits.min // empty | "min \(.)"), (.limits.max // empty | "max \(.)"), (.limits.max_moving // empty | "max_moving \(.)")]
+				| join(", ") | if . == "" then "" else " (limit \(.))" end)]
+			| if length == 0 then "the run did not finish" else join("; ") end' "$R")
+		[ "$over" != none ] && overridden
+		verdict "blocked: $OVERRODE"
+		exit $rc
+	fi
+	[ "$over" != none ] && not_needed
+	verdict "passed"
+	exit 0
 fi
 
 # The ratchet's verdict on results file $1, written to $2 and relayed;
@@ -291,13 +397,26 @@ if [ $rc = 10 ]; then
 		echo "macbox-gate: the rerun broke off (log: $OUT/rerun/gate.log): blocking on the first run"
 	fi
 fi
+blocked=$(sed -n 's/^ratchet: blocked: //p' "$RLOG" | tail -1)
+infra=$(sed -n 's/^ratchet: could not judge: //p' "$RLOG" | tail -1 | cut -c1-300)
+case $infra in
+*"machine busy"*) WHY="machine busy (other apps used the CPU during the run)" ;;
+?*) WHY="the run could not be judged (a test errored or the run did not finish)" ;;
+esac
+again=
+[ -n "$RERUN" ] && again=" (also on a rerun of those tests)"
+OVERRODE="${blocked:-$WHY}$again"
 [ $rc != 0 ] && [ "$over" != none ] && overridden
 case $rc in
 0)
 	xtask suite ratchet accept "$R" --baseline "$BASELINE" 2>&1 | relay
-	[ "$over" != none ] && echo "macbox-gate: overridden by owner for ${over#run } (passed anyway)"
+	[ "$over" != none ] && not_needed
+	if [ -n "$RERUN" ]; then verdict "passed (not worse on a rerun of $RERUN)"; else verdict "passed"; fi
 	exit 0
 	;;
-11) refuse "the suite could not be judged: $(sed -n 's/^ratchet: could not judge: //p' "$RLOG" | tail -1 | cut -c1-300)" ;;
-*) exit 1 ;;
+11) refuse "the suite could not be judged: $infra" ;;
+*)
+	verdict "blocked: $OVERRODE"
+	exit 1
+	;;
 esac

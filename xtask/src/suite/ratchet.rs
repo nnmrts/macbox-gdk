@@ -664,10 +664,11 @@ pub fn main(root: &Path, cmd: Cmd) -> Result<()> {
 
 #[derive(Debug, PartialEq)]
 pub enum Override {
-    /// Run the suite (and accept its results), but pass.
-    Run(String),
+    /// Run the suite (and accept its results), but pass. The sha and the
+    /// reason (the rest of the line).
+    Run(String, String),
     /// Pass without running the suite.
-    Skip(String),
+    Skip(String, String),
 }
 
 /// A commit of the batch being gated, with its patch id (the same for a
@@ -678,7 +679,7 @@ pub struct Commit {
 }
 
 /// The override file's lines against the batch's commits. A line is
-/// `<sha> [skip] [comment]` (7 to 40 hex digits; `#` starts a comment line).
+/// `<sha> [skip] [reason]` (7 to 40 hex digits; `#` starts a comment line).
 /// It matches when some batch commit's sha starts with it, or when `resolve`
 /// finds the named commit and its patch id equals a batch commit's (the
 /// branch's commit before the lander rebased it). The last matching line
@@ -691,11 +692,13 @@ pub fn match_override(text: &str, commits: &[Commit], resolve: &mut dyn FnMut(&s
         if !(7..=40).contains(&sha.len()) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
-        let skip = w.next() == Some("skip");
+        let rest: Vec<&str> = w.collect();
+        let skip = rest.first() == Some(&"skip");
+        let reason = rest[usize::from(skip)..].join(" ");
         let hit = commits.iter().any(|c| c.sha.starts_with(&sha))
             || resolve(&sha).is_some_and(|p| commits.iter().any(|c| c.patch_id.as_deref() == Some(p.as_str())));
         if hit {
-            found = Some(if skip { Override::Skip(sha) } else { Override::Run(sha) });
+            found = Some(if skip { Override::Skip(sha, reason) } else { Override::Run(sha, reason) });
         }
     }
     found
@@ -735,7 +738,8 @@ pub fn batch(root: &Path, base: &str) -> Result<Vec<Commit>> {
     Ok(shas.into_iter().map(|sha| Commit { patch_id: patch_id(root, &sha), sha }).collect())
 }
 
-/// `suite override`: prints `run <sha>`, `skip <sha>` or `none`.
+/// `suite override`: prints `run <sha> [reason]`, `skip <sha> [reason]` or
+/// `none`.
 pub fn override_main(root: &Path, file: &Path, base: &str) -> Result<()> {
     let text = match std::fs::read_to_string(file) {
         Ok(t) => t,
@@ -748,8 +752,8 @@ pub fn override_main(root: &Path, file: &Path, base: &str) -> Result<()> {
         patch_id(root, &full)
     };
     match match_override(&text, &commits, &mut resolve) {
-        Some(Override::Run(s)) => println!("run {s}"),
-        Some(Override::Skip(s)) => println!("skip {s}"),
+        Some(Override::Run(s, r)) => println!("{}", format!("run {s} {r}").trim_end()),
+        Some(Override::Skip(s, r)) => println!("{}", format!("skip {s} {r}").trim_end()),
         None => println!("none"),
     }
     Ok(())
@@ -1027,16 +1031,17 @@ mod tests {
     fn override_matching() {
         let mut no = |_: &str| None;
         assert_eq!(match_override("", &commits(), &mut no), None);
-        assert_eq!(match_override("aaaa111 flaky light\n", &commits(), &mut no), Some(Override::Run("aaaa111".into())));
-        assert_eq!(match_override("FFFF0000FFFF skip\n", &commits(), &mut no), Some(Override::Skip("ffff0000ffff".into())));
+        assert_eq!(match_override("aaaa111 flaky light\n", &commits(), &mut no), Some(Override::Run("aaaa111".into(), "flaky light".into())));
+        assert_eq!(match_override("FFFF0000FFFF skip\n", &commits(), &mut no), Some(Override::Skip("ffff0000ffff".into(), String::new())));
+        assert_eq!(match_override("aaaa111 skip  no time today", &commits(), &mut no), Some(Override::Skip("aaaa111".into(), "no time today".into())));
         // Too short, not hex, comments, other commits: ignored.
         assert_eq!(match_override("aaaa11\n# aaaa1111\nzzzz1111\n1234567\n", &commits(), &mut no), None);
         // The last matching line decides.
-        assert_eq!(match_override("aaaa1111\naaaa1111 skip\n", &commits(), &mut no), Some(Override::Skip("aaaa1111".into())));
-        assert_eq!(match_override("aaaa1111 skip\nffff0000ffff\n", &commits(), &mut no), Some(Override::Run("ffff0000ffff".into())));
+        assert_eq!(match_override("aaaa1111\naaaa1111 skip\n", &commits(), &mut no), Some(Override::Skip("aaaa1111".into(), String::new())));
+        assert_eq!(match_override("aaaa1111 skip\nffff0000ffff\n", &commits(), &mut no), Some(Override::Run("ffff0000ffff".into(), String::new())));
         // The branch's commit before the rebase: same patch id.
         let mut pre = |s: &str| (s == "9999999").then(|| "p1".to_owned());
-        assert_eq!(match_override("9999999 skip", &commits(), &mut pre), Some(Override::Skip("9999999".into())));
+        assert_eq!(match_override("9999999 skip", &commits(), &mut pre), Some(Override::Skip("9999999".into(), String::new())));
         let mut other = |_: &str| Some("p2".to_owned());
         assert_eq!(match_override("9999999", &commits(), &mut other), None);
     }
